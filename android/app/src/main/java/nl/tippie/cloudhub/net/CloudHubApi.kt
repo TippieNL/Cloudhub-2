@@ -117,7 +117,7 @@ class CloudHubApi(
     /**
      * Sign in with a password.
      *
-     * For an account with SMS two-step verification a right password is only
+     * For an account with two-step verification a right password is only
      * half of it: the server answers 401 TWO_FACTOR_REQUIRED, with a fresh
      * session and CSRF token that are not signed in yet. That comes back as a
      * [LoginResult] carrying [LoginResult.twoFactor] rather than as an error,
@@ -146,16 +146,16 @@ class CloudHubApi(
 
     /* ---- the second step of signing in ------------------------------------
      *
-     * For a session whose password was right and whose account wants a texted
-     * code as well. Each acts on that session's waiting sign-in; once it has
+     * For a session whose password was right and whose account wants a code
+     * as well, by email or by text message (see SecondStep). Each acts on that session's waiting sign-in; once it has
      * lapsed (15 minutes) or been cancelled they answer 401
      * TWO_FACTOR_EXPIRED, which means "enter the password again".
      */
 
-    /** Text a code to the account's phone. Refused for a while after the last one. */
+    /** Send a code to the account's address or phone. Refused for a while after the last one. */
     suspend fun sendSignInCode(): CodeSent = post("/api/auth/two-factor/send", emptyMap()) { decode(it) }
 
-    /** Check the texted code; on success the session is signed in, with a new ID and CSRF token. */
+    /** Check the code; on success the session is signed in, with a new ID and CSRF token. */
     suspend fun verifySignIn(code: String): LoginResult =
         post("/api/auth/two-factor/verify", mapOf("code" to code)) {
             decode<LoginResult>(it).also { r -> client.csrfToken = r.csrfToken }
@@ -173,42 +173,36 @@ class CloudHubApi(
     /* ---- managing two-step verification -----------------------------------
      *
      * The signed-in account's own. Like the password, open to every role, and
-     * every change asks for the current password and a texted code; see
+     * every change asks for the current password and a code; see
      * TwoFactorStage for the shape of a change.
      */
 
     suspend fun twoFactor(): TwoFactorOverview = get("/api/users/me/two-factor") { decode(it) }
 
     /**
-     * Begin a change: "phone" turns it on or moves it to [phone], "disable"
-     * turns it off, "recovery" replaces the recovery codes. With
-     * [useRecoveryCode] the current phone is answered with a recovery code, so
-     * nothing is texted to it -- for a phone that is lost.
+     * Begin a change: "email" or "phone" turns it on or moves codes to
+     * [destination] -- the new address, or the new number -- "disable" turns
+     * it off, "recovery" replaces the recovery codes. With [useRecoveryCode]
+     * the current address or phone is answered with a recovery code, so
+     * nothing is sent to it -- for a mailbox or a phone that is out of reach.
      */
     suspend fun startTwoFactorChange(
         action: String,
         currentPassword: String,
-        phone: String? = null,
+        destination: String? = null,
         useRecoveryCode: Boolean = false,
-    ): TwoFactorStage {
-        val body = buildMap {
-            put("action", action)
-            put("currentPassword", currentPassword)
-            if (phone != null) put("phone", phone)
-            put("method", if (useRecoveryCode) "recovery" else "sms")
-        }
-        return post("/api/users/me/two-factor/start", body) { decode(it) }
-    }
+    ): TwoFactorStage =
+        post("/api/users/me/two-factor/start", twoFactorStartBody(action, currentPassword, destination, useRecoveryCode)) { decode(it) }
 
-    /** Text the code for the change under way again. */
+    /** Send the code for the change under way again. */
     suspend fun resendTwoFactorCode(): TwoFactorStage =
         post("/api/users/me/two-factor/resend", emptyMap()) { decode(it) }
 
-    /** Answer the step the change is at with a texted code. */
+    /** Answer the step the change is at with the code that was sent. */
     suspend fun confirmTwoFactorChange(code: String): TwoFactorStage =
         post("/api/users/me/two-factor/confirm", mapOf("code" to code)) { decode(it) }
 
-    /** Answer the current phone's step with a recovery code instead. */
+    /** Answer the current address's or phone's step with a recovery code instead. */
     suspend fun confirmTwoFactorChangeWithRecoveryCode(recoveryCode: String): TwoFactorStage =
         post("/api/users/me/two-factor/confirm", mapOf("recoveryCode" to recoveryCode)) { decode(it) }
 
@@ -495,3 +489,21 @@ class CloudHubApi(
  * client writes it too (see [CloudHubApi.thumbnailUrl]).
  */
 fun thumbnailVersion(modified: String, size: Long): String = "$modified-$size"
+
+/**
+ * What POST /api/users/me/two-factor/start is sent: the new address under
+ * "email", a new number under "phone" -- the names every kind of server reads.
+ */
+internal fun twoFactorStartBody(
+    action: String,
+    currentPassword: String,
+    destination: String?,
+    useRecoveryCode: Boolean,
+): Map<String, String> = buildMap {
+    put("action", action)
+    put("currentPassword", currentPassword)
+    if (destination != null) put(if (action == "email") "email" else "phone", destination)
+    // Only ever "recovery". No server reads anything else from it, and each
+    // defaults to its own way of sending, so naming one could only mislead.
+    if (useRecoveryCode) put("method", "recovery")
+}

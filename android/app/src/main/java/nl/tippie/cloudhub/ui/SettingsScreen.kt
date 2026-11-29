@@ -9,6 +9,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudQueue
@@ -23,7 +24,6 @@ import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PieChart
 import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.*
@@ -131,9 +131,9 @@ fun SettingsScreen(
                 // Open to every role for the same reason: securing your own
                 // account is not a write to anyone's files.
                 SettingsRow(
-                    icon = Icons.Default.Sms,
+                    icon = Icons.Default.VerifiedUser,
                     title = "Two-step verification",
-                    supporting = "A code by text message when you sign in",
+                    supporting = "A code by email or text message when you sign in",
                     onClick = onOpenTwoFactor,
                     trailing = { Chevron() },
                 )

@@ -198,7 +198,7 @@ fun SignInScreen(
             }
         }
     }
-    // A texted code and a recovery code look nothing alike: switching starts afresh.
+    // A sent code and a recovery code look nothing alike: switching starts afresh.
     LaunchedEffect(codeStep?.recovery) { code = "" }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -589,8 +589,8 @@ private fun AnimatedField(
 }
 
 /**
- * The second step, for an account with SMS two-step verification: the code
- * texted to its phone, or one of its recovery codes.
+ * The second step, for an account with two-step verification: the code
+ * emailed or texted to it, or one of its recovery codes.
  *
  * The code goes out when the step opens (see SignInViewModel.codeStep), so
  * by the time this is on screen it is usually on its way. Typing the last
@@ -649,8 +649,8 @@ private fun CodeForm(
                     imeAction = ImeAction.Done,
                 )
             } else {
-                // The number pad, and with it the keyboard's offer of the
-                // code from the newest text message.
+                // The number pad -- and for a texted code, the keyboard's
+                // offer of the code from the newest message.
                 KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done)
             },
             keyboardActions = KeyboardActions(onDone = { onVerify() }),
@@ -667,10 +667,10 @@ private fun CodeForm(
             ),
         )
 
-        // About the texted code, so not shown over a recovery code -- unless it
-        // is the reason a recovery code is all there is.
+        // About the code that was sent, so not shown over a recovery code --
+        // unless it is the reason a recovery code is all there is.
         AnimatedVisibility(
-            visible = step.notice != null && step.error == null && (!step.recovery || !step.smsAvailable),
+            visible = step.notice != null && step.error == null && (!step.recovery || !step.canSend),
             enter = fadeIn(tween(180)) + expandVertically(tween(180)),
             exit = fadeOut(tween(120)) + shrinkVertically(tween(120)),
         ) {
@@ -713,7 +713,7 @@ private fun CodeForm(
         }
 
         Spacer(Modifier.height(10.dp))
-        if (step.smsAvailable && !step.recovery) {
+        if (step.canSend && !step.recovery) {
             val wait = step.resendWait(now)
             CodeLink(
                 text = when {
@@ -725,9 +725,9 @@ private fun CodeForm(
                 onClick = onResend,
             )
         }
-        if (step.smsAvailable) {
+        if (step.canSend) {
             CodeLink(
-                text = if (step.recovery) "Use a texted code instead" else "Use a recovery code instead",
+                text = if (step.recovery) "Use ${step.codeKind} instead" else "Use a recovery code instead",
                 enabled = !step.verifying,
                 onClick = onSwitch,
             )

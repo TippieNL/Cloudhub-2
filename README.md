@@ -826,32 +826,52 @@ verification turned on from another device — returns to this screen with
 
 ### Two-step verification
 
-For an account with SMS two-step verification (see **Two-step verification
-(SMS)**) a right password turns the card into the code step: the code is texted
-as it opens, the number pad comes up, and the sixth digit checks it — **Verify**
-is there for anyone who expects a button. **Send a new code** counts down the
+The app signs in to an account with two-step verification whichever way its
+server sends codes: by **email** (the email-only server, Cloudhub-web), by
+**text message** (this server, see **Two-step verification (SMS)**), or either,
+per account, on a server that does both. Since 5.3 it reads all three kinds of
+answer into one picture (`net/Models.kt`), so every screen names the right
+thing: the masked address (`k•••@example.com`) or the number's last digits,
+"the code from the email" or "from the text message". Up to 5.2 the app spoke
+only of texts, and against an email server it said "texted code" and could not
+turn email codes on from Settings.
+
+A right password turns the card into the code step: the code is sent as it
+opens, the number pad comes up, and the sixth digit checks it — **Verify** is
+there for anyone who expects a button. **Send a new code** counts down the
 server's wait; **Use a recovery code instead** takes one of the saved codes;
 Back, or **Back to sign in**, returns to the password and makes the code that
 was sent stop working. A wrong code shakes the card, empties the field and says
 how many tries are left; a sign-in that waited too long (15 minutes) goes back
-to the password. If the app is closed while the code is fetched from the
-messages app, it reopens on the code step, with the code already sent still
-good. Nothing is signed in until the server has checked the code.
+to the password. If the app is closed while the code is being fetched from
+the mail or messages app, it reopens on the code step, with the code already
+sent still good. When the server cannot send a code — no mail server, or an
+account turned on for texts on a server that now only emails — the step asks
+for a recovery code and says why. Nothing is signed in until the server has
+checked the code.
 
-**Settings** → **Two-step verification** shows whether it is on, and turns it
-on, changes the number, makes new recovery codes and turns it off — each with
-the current password and a texted code, the same as the web app's **Security**
-panel. New recovery codes are shown once, numbered, with **Copy** (marked
-sensitive, so Android 13 and later keep them out of clipboard previews) and
-**Share** (to a password manager or a note); leaving without saving them asks
-first. **No access to your phone?** answers the current phone with a recovery
-code.
+**Settings** → **Two-step verification** shows whether it is on and how codes
+come, and offers what the server can do: **Turn on** (by email, by text, or
+both to choose from), **Change email address** or **Change number**, **Use
+email instead** or **Use text messages instead** on a server that does both,
+**Add email address** for an account on with nowhere to send codes, **New
+recovery codes** and **Turn off** — each with the current password and a code,
+the same as the web app's **Security** panel. New recovery codes are shown
+once, numbered, with **Copy** (marked sensitive, so Android 13 and later keep
+them out of clipboard previews) and **Share** (to a password manager or a
+note); leaving without saving them asks first. **No access to your email?**
+(or phone) answers the current address with a recovery code.
 
-The app does not read the text message itself. Where the phone offers it, the
-keyboard's suggestion of the newest code or the messages app's **Copy code**
-fills the field; otherwise it is typed. Reading the message directly would need
-Google Play services (the SMS Retriever API), which a self-hosted app should
-not depend on.
+The app reads neither the email nor the text message. The keyboard's or the
+mail app's suggestion of the newest code fills the field where the phone
+offers it; otherwise it is typed. Reading messages directly would need
+permissions, or Google Play services (the SMS Retriever API), that a
+self-hosted app should not depend on.
+
+`TwoFactorEmailIntegrationTest` proves the email calls against a running email
+server: point Cloudhub-web at its stand-in SMTP server
+(`tests/http/smtp_sink.php`) and set `CLOUDHUB_TEST_EMAIL_2FA_URL` and
+`CLOUDHUB_TEST_MAIL_SINK` (the sink's `received.jsonl`); without them it skips.
 
 ### Settings and Storage
 
@@ -1549,6 +1569,19 @@ signed with a different key is refused as an update ("App not installed"); it
 installs only after the old app is uninstalled, which clears what the app keeps
 on the phone — the server address, the remembered username, saved video
 positions, queued uploads — and nothing on the server.
+
+Which key signed what, by certificate SHA-256 (`apksigner verify --print-certs`):
+
+| APKs | Certificate |
+|---|---|
+| 4.5 – 5.2 | `a08484d6…96511130` |
+| 4.8 of PR #9 (two-step codes by email, built from 4.7) | `ac0ba564…bc7c7ca6` |
+| 5.3 | `36844370…0e34c905` |
+
+Neither earlier key was available where 5.3 was built, so 5.3 installs only
+after the app on the phone is uninstalled. Keep 5.3's `keystore.jks` and
+`keystore.properties`, and put them back in `android/` before building the next
+version, so that it installs as an update.
 
 ## Working offline
 
