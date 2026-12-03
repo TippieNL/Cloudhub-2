@@ -133,13 +133,15 @@ fun FilesScreen(
     onRevealed: () -> Unit = {},
 ) {
     val state by model.state.collectAsState()
-    val uploads = rememberUploadState()
+    var failuresDismissed by remember { mutableIntStateOf(0) }
+    val uploads = rememberUploadState(reread = failuresDismissed)
     val snackbar = remember { SnackbarHostState() }
     var showNewFolder by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<FileEntry?>(null) }
     var picking by remember { mutableStateOf<PickerRequest?>(null) }
     var menuFor by remember { mutableStateOf<FileEntry?>(null) }
     var propertiesFor by remember { mutableStateOf<FileEntry?>(null) }
+    var deleting by remember { mutableStateOf<DeleteRequest?>(null) }
     var overflow by remember { mutableStateOf(false) }
 
     /* ---- adding subtitles ------------------------------------------------
@@ -213,7 +215,9 @@ fun FilesScreen(
             // them would be worse than no bar.
             UploadTracker(
                 state = uploads,
-                onDismissFailures = onDismissUploadFailures,
+                // Read again at once: with nothing uploading, no worker would
+                // report the change, and the dismissed refusals stayed up.
+                onDismissFailures = { onDismissUploadFailures(); failuresDismissed++ },
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             )
         },
@@ -270,7 +274,7 @@ fun FilesScreen(
                     onClear = model::clearSelection,
                     onMove = { picking = PickerRequest(state.selected.toList(), moving = true) },
                     onCopy = { picking = PickerRequest(state.selected.toList(), moving = false) },
-                    onDelete = { model.delete(state.selected.toList()) },
+                    onDelete = { deleting = DeleteRequest.of(state.selected, state.visible) },
                 )
             }
 
@@ -300,7 +304,7 @@ fun FilesScreen(
             onRename = { menuFor = null; renaming = entry },
             onMove = { menuFor = null; picking = PickerRequest(listOf(entry.path), moving = true) },
             onCopy = { menuFor = null; picking = PickerRequest(listOf(entry.path), moving = false) },
-            onDelete = { menuFor = null; model.delete(listOf(entry.path)) },
+            onDelete = { menuFor = null; deleting = DeleteRequest.of(entry) },
             onAddSubtitles = { menuFor = null; subtitlesFor = entry; subtitlePicker.launch("*/*") },
             onProperties = { menuFor = null; propertiesFor = entry },
             favorite = entry.path in state.favorites,
@@ -310,6 +314,14 @@ fun FilesScreen(
 
     propertiesFor?.let { entry ->
         PropertiesSheet(entry = entry, onDismiss = { propertiesFor = null })
+    }
+
+    deleting?.let { request ->
+        ConfirmDelete(
+            request = request,
+            onDismiss = { deleting = null },
+            onConfirm = { deleting = null; model.delete(request.paths) },
+        )
     }
 
     val video = subtitlesFor
@@ -458,8 +470,8 @@ private fun rememberSettledSkeleton(target: Shown): Shown {
 
 @Composable
 private fun SkeletonList(grid: Boolean) {
-    // One transition for the whole screen, its progress handed to every card.
-    val progress = rememberShimmer()
+    // Every card sweeps from the app's one shimmer clock (see ShimmerClock),
+    // read as each card draws; nothing here recomposes while it sweeps.
     val height = LocalConfiguration.current.screenHeightDp
 
     Box(
@@ -479,7 +491,7 @@ private fun SkeletonList(grid: Boolean) {
                     verticalArrangement = Arrangement.spacedBy(GRID_GAP),
                     userScrollEnabled = false,
                 ) {
-                    items(skeletonCount(columns, height, cardHeight)) { SkeletonTile(progress) }
+                    items(skeletonCount(columns, height, cardHeight)) { SkeletonTile() }
                 }
             }
         } else {
@@ -487,7 +499,7 @@ private fun SkeletonList(grid: Boolean) {
                 contentPadding = PaddingValues(vertical = 6.dp),
                 userScrollEnabled = false,
             ) {
-                items(skeletonCount(1, height, ROW_HEIGHT.value.toInt())) { SkeletonRow(progress) }
+                items(skeletonCount(1, height, ROW_HEIGHT.value.toInt())) { SkeletonRow() }
             }
         }
     }
@@ -642,7 +654,10 @@ private fun EntryList(
             verticalArrangement = Arrangement.spacedBy(GRID_GAP),
             modifier = Modifier.fillMaxSize(),
         ) {
-            itemsIndexed(entries) { index, entry ->
+            // Keyed by path: a filter re-flows the cards that are still there
+            // instead of re-filling every slot, and a file added above keeps
+            // the one you were looking at in place.
+            itemsIndexed(entries, key = { _, entry -> entry.path }) { index, entry ->
                 FileTile(
                     api, entry, entry.path in state.selected, searching,
                     onOpen = { leaving(index, entry); onOpen(entry) },
@@ -650,7 +665,7 @@ private fun EntryList(
                     onMenu = { onMenu(entry) },
                     // animateItem gives filtering-as-you-type a re-flow rather
                     // than a snap; the stagger only touches the first screenful.
-                    modifier = Modifier.animateItem().staggered(entrance.value, index),
+                    modifier = Modifier.animateItem().staggered({ entrance.value }, index),
                     favorite = entry.path in state.favorites,
                 )
             }
@@ -661,13 +676,13 @@ private fun EntryList(
             contentPadding = PaddingValues(vertical = 6.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            itemsIndexed(entries) { index, entry ->
+            itemsIndexed(entries, key = { _, entry -> entry.path }) { index, entry ->
                 FileRow(
                     api, entry, entry.path in state.selected, searching,
                     onOpen = { leaving(index, entry); onOpen(entry) },
                     onLongPress = { onLongPress(entry.path) },
                     onMenu = { onMenu(entry) },
-                    modifier = Modifier.animateItem().staggered(entrance.value, index),
+                    modifier = Modifier.animateItem().staggered({ entrance.value }, index),
                     favorite = entry.path in state.favorites,
                 )
             }
@@ -729,12 +744,16 @@ private const val STAGGER_LIMIT = 12
  * Reads the one shared driver rather than starting an animation per card --
  * with fifty files on screen that would be fifty animation clocks for an
  * effect lasting half a second.
+ *
+ * Read inside the layer, as it draws. Read while composing, as it was, the
+ * driver recomposed the whole list -- every card and every thumbnail on
+ * screen -- on each frame of the half second a folder takes to arrive.
  */
-private fun Modifier.staggered(progress: Float, index: Int): Modifier {
-    if (index >= STAGGER_LIMIT || progress >= 1f) return this
+private fun Modifier.staggered(progress: () -> Float, index: Int): Modifier {
+    if (index >= STAGGER_LIMIT) return this
     val start = index / (STAGGER_LIMIT * 1.6f)
-    val local = ((progress - start) / (1f - start)).coerceIn(0f, 1f)
     return this.graphicsLayer {
+        val local = ((progress() - start) / (1f - start)).coerceIn(0f, 1f)
         alpha = local
         translationY = (1f - local) * 40f
     }

@@ -514,13 +514,23 @@ $checks['the card and its skeleton share one layout'] =
 $checks['the skeleton is sized from the real grid, not hard-coded'] =
     str_contains($browser, 'fun skeletonCount(columns: Int, viewportHeightDp: Int, cardHeightDp: Int)')
     && str_contains($files, 'skeletonCount(columns,');
-// Thirty cards each driving an infinite transition is thirty clocks for one effect.
+// Thirty cards each driving an infinite transition is thirty clocks for one
+// effect. And a sweep read while composing recomposes every card on screen on
+// every frame: 5.3's thumbnails each ran their own for as long as they were
+// on screen. One clock for the app, read while drawing, running only while a
+// placeholder is there to draw it.
 $checks['the shimmer is one animation for the whole screen'] =
-    substr_count($cards, 'rememberInfiniteTransition') === 1
-    && str_contains($cards, 'fun rememberShimmer(): Float')
-    && str_contains($files, 'val progress = rememberShimmer()');
+    str_contains($cards, 'class ShimmerClock')
+    && substr_count($cards, 'withFrameMillis { now ->') === 1
+    && str_contains($cards, 'snapshotFlow { drawing > 0 }')
+    && str_contains($cards, 'val start = -span + clock.progress * (size.width + span)')
+    && !str_contains($cards, 'rememberInfiniteTransition')
+    && !str_contains($cards, 'rememberShimmer(')
+    && !str_contains($files, 'rememberShimmer(')
+    && str_contains($theme, 'ProvideShimmer {');
 $checks['the shimmer holds still under Reduce Motion'] =
-    str_contains($cards, 'if (LocalReduceMotion.current) return SHIMMER_STILL');
+    str_contains($cards, 'LaunchedEffect(clock, still) { if (!still) clock.run() }')
+    && str_contains($cards, 'private val sweep = mutableFloatStateOf(SHIMMER_STILL)');
 // TalkBack reading a dozen empty cards as content is worse than silence.
 $checks['placeholders are not announced as content'] =
     str_contains($cards, 'clearAndSetSemantics { }')
@@ -558,16 +568,27 @@ $checks['the add sheet offers no album'] =
 $propertiesBody = (string)@substr($dialogs, (int)strpos($dialogs, 'fun PropertiesSheet('), 900);
 $checks['file details are shown from what was already fetched'] =
     str_contains($dialogs, 'fun PropertiesSheet(') && !str_contains($propertiesBody, 'api.');
+// And without a subcomposition per tile, which Coil itself warns is the slow
+// path in a scrolling list.
 $checks['thumbnails hold their place while they load'] =
-    str_contains($cards, 'AsyncImagePainter.State.Loading ->')
-    && str_contains($cards, 'SkeletonBlock(progress, Modifier.fillMaxSize()');
+    str_contains($cards, 'is AsyncImagePainter.State.Loading -> SkeletonBlock(Modifier.fillMaxSize()')
+    && !str_contains((string)preg_replace('#/\*.*?\*/|//[^\n]*#s', '', $cards), 'SubcomposeAsyncImage');
 $checks['folders get a mark rather than a blank tile'] =
     str_contains($cards, 'private fun FolderGlyph');
+// Only keyed items can re-flow: keyed by position, a filter refilled every
+// slot in place, and nothing moved.
 $checks['filtering re-flows the grid rather than snapping'] =
-    str_contains($files, 'Modifier.animateItem()');
+    str_contains($files, 'Modifier.animateItem()')
+    && substr_count($files, 'itemsIndexed(entries, key = { _, entry -> entry.path })') === 2
+    && str_contains($viewModel, 'source.distinctBy { it.path }');
 // An entrance on every item means scrolling pays for an animation forever.
 $checks['the entrance stagger stops after the first screenful'] =
     str_contains($files, 'STAGGER_LIMIT') && str_contains($files, 'if (index >= STAGGER_LIMIT');
+// Read in the layer, not in composition, where it recomposed the whole list on
+// every frame of a folder's arrival.
+$checks['the entrance is read while drawing'] =
+    str_contains($files, 'private fun Modifier.staggered(progress: () -> Float, index: Int)')
+    && str_contains($files, 'staggered({ entrance.value }, index)');
 $checks['breadcrumb segments are targets, and scroll'] =
     str_contains($files, 'private fun Crumb(') && str_contains($files, 'horizontalScroll(scroll)')
     && str_contains($files, 'scroll.animateScrollTo(scroll.maxValue)');

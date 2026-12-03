@@ -245,8 +245,10 @@ $checks['the app has a Favorites screen'] =
     str_contains($main, 'data object Favorites : Screen') && str_contains($main, 'is Screen.Favorites -> FavoritesScreen(');
 $checks['a new sign-in starts with no stars'] =
     str_contains($model, 'it.copy(favorites = emptySet(), favoriteEntries = emptyList())');
+// open(target): the folder asked for last, which is the one on screen unless
+// another is on its way -- see FilesViewModel.target.
 $checks['anything that can move a file reloads the stars'] =
-    (bool)preg_match('/fun refresh\(\) \{\s*open\(_state\.value\.path\)\s*loadFavorites\(\)/', $model);
+    (bool)preg_match('/fun refresh\(\) \{\s*open\(target\)\s*loadFavorites\(\)/', $model);
 $checks['the star is offered whatever the role'] = (function () use ($sheet): bool {
     $star = strpos($sheet, '"Add to favorites"');
     $gate = strpos($sheet, 'if (canWrite) {');

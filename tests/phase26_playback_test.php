@@ -162,12 +162,13 @@ $checks['the frame is scaled to something the server accepts'] =
 
 // Spelling updated with the settings redesign: the size and the clear action
 // became one row that shows what it holds and empties on a tap. What is pinned
-// is that both are still there.
+// is that both are still there -- and, since 5.4, that the emptying is done off
+// the main thread, where deleting a full cache could freeze the screen.
 $checks['the video cache can be seen and emptied'] =
     str_contains($settings, 'title = "Cached video"')
     && str_contains($settings, 'onClearVideoCache()')
-    && str_contains($settings, 'humanBytes(video)')
-    && str_contains($main, 'onClearVideoCache = { MediaCache.clear(this@MainActivity) }');
+    && str_contains($settings, 'sizeLabel(video)')
+    && str_contains($main, 'onClearVideoCache = { lifecycleScope.launch(Dispatchers.IO) { MediaCache.clear(this@MainActivity) } }');
 
 $bad = false;
 foreach ($checks as $name => $ok) {

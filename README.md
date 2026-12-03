@@ -765,11 +765,46 @@ arrive without a stagger, and nothing drifts. Placeholders are hidden from
 screen readers — TalkBack hears "Loading this folder" once instead of a dozen
 empty cards read as content.
 
+**What that used to cost.** Every thumbnail ran a shimmer clock of its own and
+read it while composing, so each one was rebuilt every frame — and went on
+being rebuilt after its picture had arrived, for as long as it stayed on
+screen. Since 5.4 one clock serves the whole screen. It runs only while
+something is actually loading, and it is read while drawing, so the sweep
+repaints without rebuilding a card. The opening stagger is read the same way,
+where it used to rebuild the whole list on every frame of it. Cards are now
+keyed by path: the re-flow promised above needs that, and without it filtering
+changed what each position showed rather than moving anything. A path the
+server lists twice is shown once, since a key used twice would crash the grid.
+A folder is sorted once, not again for every selection, snackbar and keystroke
+in the filter box.
+
 **An empty folder and a failed one are no longer the same screen.** A listing
 that fails now says so and offers **Retry**; it used to flash the error through
 a snackbar that cleared itself and then report "This folder is empty" about
 files it had never managed to ask for. "Nothing matched" is likewise its own
 state, distinct from a folder that really has nothing in it.
+
+**The folder you opened last is the one you see.** Opening a folder while
+another was still loading let the two answers race, and whichever came back
+last was shown, so a slow folder could replace the one you had already moved
+on to. A folder that failed also left the previous folder's path behind, so
+**Retry** and **Refresh** asked for the folder *before* the one that failed.
+Each load now replaces the one in flight. The failed folder is the one named,
+and Retry and Refresh ask for it.
+
+**A delete from the browser asks first.** The photo viewer always did. A file's
+menu and the selection bar sent a folder, and everything in it, to the trash
+on one tap. Both now say what is going ("Delete Holiday?", "Delete 12
+items?"). **Empty** in the trash is the one delete that cannot be undone, and
+it now asks as well.
+
+**A PDF opens.** A file with no viewer in the app (a PDF, a text file, a
+document) is handed to an app on the phone that has one. Before 5.4 that app was
+handed the file's address on the server, which nothing but this app can open:
+every request needs this app's session, and a server with its own certificate
+is trusted by this app alone. So a PDF opened a browser at a sign-in error. Now
+the file is fetched first, with "Opening…" while it comes, and offered
+read-only through the app's `FileProvider`, the same way a shared photo is.
 
 The file menu also shows **Properties** — type, size, when it changed and where
 it lives, all from the listing the app already has.
@@ -960,6 +995,16 @@ draws from. It used to build a new image loader to clear, which emptied that
 loader's own memory cache — empty by definition — and left every thumbnail on
 screen in memory.
 
+Since 5.4 the cache sizes and the upload count are measured off the main
+thread, and show "…" for the moment that takes. Settings used to walk both
+cache folders while drawing itself, and walk them again on every redraw. That
+meant every tick of the thumbnail scan above, so a cache of thousands of files
+stalled the screen it was on. Clearing a cache moved off the main thread too.
+
+Signing out forgets the session the app holds in memory, not only the saved
+copy. Before 5.4 the old session went on being sent until the app was closed,
+and was written back to disk with the next cookie the server set.
+
 ### The photo viewer
 
 The photo has the whole screen — behind the status and navigation bars as well
@@ -1047,11 +1092,18 @@ press.
 The screen stays awake while a video is playing and stops doing so the moment
 you leave, and the player ducks and pauses for calls and other apps.
 
+Putting the app away (Home, or switching to another app) pauses a video and
+writes down exactly where it got to, besides the save every five seconds while
+it plays. Before 5.4 it played on, sound and network included, from a phone in
+a pocket. Audio plays on: that is listening, and needs no screen.
+
 Reopen a video you did not finish and it offers to carry on where you stopped,
 with **Start over** in the snackbar if you would rather not. Positions inside
 the first or last few seconds are not offered — resuming a film ten seconds
 from the end is worse than starting it — a finished video is forgotten, and the
-remembered set is capped so preferences cannot grow without limit.
+remembered set is capped so preferences cannot grow without limit. When the
+cap is reached, the video that goes is the one watched longest ago. Before 5.4
+it was the one *first* watched, even if you had been watching it last night.
 
 ### Going back
 
@@ -1244,6 +1296,16 @@ Everything joins the same upload queue. Because the bytes are copied on enqueue
 free while it is staged, so the space is checked before the copy starts and a
 full phone is told plainly rather than failing part-way through.
 
+A photo or clip taken from the app is the exception. The camera wrote it into
+the app's own storage already, so since 5.4 it is moved into the queue rather
+than copied: it needs no room twice over, and it is gone once it has uploaded.
+Before, the upload deleted only its copy, so every capture ever taken from the
+app stayed behind in the cache.
+
+Files shared to the app are queued once. Before 5.4, reopening the app from
+Recents queued the same files again, as did Android rebuilding the app after
+reclaiming its memory. Both replay the share that started it.
+
 ### Watching an upload
 
 Queueing files used to end in a toast — "3 files queued" — and then silence
@@ -1272,12 +1334,19 @@ service type on top, to buy expedited scheduling this app does not need. If you
 refuse the notification permission you lose the notification and nothing else —
 the in-app bar and the uploads themselves are unaffected.
 
+Since 5.4, progress is reported a few times a second at most, and always at a
+file's last chunk. On a fast network a chunk lands every few dozen
+milliseconds. Each report was a database write, a notification (which Android
+drops past a few a second anyway) and a re-read of the queue, and the bar did
+that re-read on the main thread. It now reads off the main thread.
+
 **A refused upload no longer vanishes.** When the server rejects a file for
 good — over quota, too large, not allowed — retrying cannot help, so the item
 was dropped and its staged bytes deleted. Silently: you saw "1 file queued", the
 file never arrived, and there was no error anywhere to explain it. Refusals are
 now kept with the server's own wording, listed under the queue, and dismissed
-when you have read them.
+when you have read them. Until 5.4, **Dismiss** cleared them from the queue but
+left the banner up until the next upload moved.
 
 ### An upload no longer takes the whole line
 
@@ -1307,6 +1376,10 @@ round trips and nothing else. The decision is taken again for every chunk, so
 opening a video part-way through an upload is noticed, and the idle chunk is
 2 MB rather than the server's 8 so that it is noticed within seconds rather
 than within a minute.
+
+"On screen" means on screen. Before 5.4, a viewer left open when the app went
+into the background still counted as watching, so an upload carried on at the
+slow pace with nobody looking until the app was opened again.
 
 On the server, a chunk upload no longer holds the **session lock**. PHP's files
 session handler holds an exclusive lock on the session file for the whole
@@ -1577,11 +1650,20 @@ Which key signed what, by certificate SHA-256 (`apksigner verify --print-certs`)
 | 4.5 – 5.2 | `a08484d6…96511130` |
 | 4.8 of PR #9 (two-step codes by email, built from 4.7) | `ac0ba564…bc7c7ca6` |
 | 5.3 | `36844370…0e34c905` |
+| 5.4 | `f5236cfd…5d3d3e6a` |
 
-Neither earlier key was available where 5.3 was built, so 5.3 installs only
-after the app on the phone is uninstalled. Keep 5.3's `keystore.jks` and
-`keystore.properties`, and put them back in `android/` before building the next
-version, so that it installs as an update.
+No earlier key was available where 5.3 was built, nor where 5.4 was, so each
+installs only after the app on the phone is uninstalled. Keep 5.4's
+`keystore.jks` and `keystore.properties`, and put them back in `android/` before
+building the next version, so that it installs as an update.
+
+An APK already built can be moved onto a key you kept instead. Signing it again
+replaces the signature it has:
+
+    apksigner sign --ks keystore.jks --ks-key-alias cloudhub \
+        --out CloudHub-5.4-update.apk CloudHub-5.4.apk
+
+With 5.3's keystore, that gives a 5.4 that installs over 5.3 as an update.
 
 ## Working offline
 

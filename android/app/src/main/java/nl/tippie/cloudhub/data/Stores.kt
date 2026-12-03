@@ -122,9 +122,7 @@ class Settings(context: Context) {
     fun resumePositionOf(path: String): Long = readResumeMap()[path] ?: 0L
 
     fun rememberResumePosition(path: String, positionMs: Long) {
-        val updated = readResumeMap().toMutableMap()
-        if (positionMs <= 0) updated.remove(path) else updated[path] = positionMs
-        writeResumeMap(ResumePolicy.prune(updated, ResumePolicy.MAX_REMEMBERED))
+        writeResumeMap(ResumePolicy.remembered(readResumeMap(), path, positionMs))
     }
 
     fun forgetResumePosition(path: String) = rememberResumePosition(path, 0L)
@@ -274,6 +272,21 @@ object ResumePolicy {
         if (positionMs < MIN_POSITION_MS) return false
         if (durationMs <= 0) return true
         return positionMs < durationMs - END_MARGIN_MS
+    }
+
+    /**
+     * [entries] with [path] at [positionMs] -- or gone, at zero -- as the most
+     * recent, and pruned to [MAX_REMEMBERED].
+     *
+     * Taken out and put back rather than overwritten: a map keeps a key where
+     * it was first inserted, so a film watched again tonight stayed as old as
+     * the first time it was watched, and was the first to be forgotten.
+     */
+    fun remembered(entries: Map<String, Long>, path: String, positionMs: Long): Map<String, Long> {
+        val updated = LinkedHashMap(entries)
+        updated.remove(path)
+        if (positionMs > 0) updated[path] = positionMs
+        return ResumePolicy.prune(updated, ResumePolicy.MAX_REMEMBERED)
     }
 
     /**
