@@ -40,15 +40,19 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
+import coil.decode.BitmapFactoryDecoder
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.size.Scale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import nl.tippie.cloudhub.CloudHubApp
 import nl.tippie.cloudhub.net.CloudHubApi
 import nl.tippie.cloudhub.net.FileEntry
 import nl.tippie.cloudhub.net.thumbnailVersion
+import kotlin.coroutines.cancellation.CancellationException
 
 /* -------------------------------------------------------------------------
  * Dimensions the card and its skeleton must agree on.
@@ -419,11 +423,7 @@ private fun Preview(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
     when (entry.kind) {
         FileEntry.Kind.FOLDER -> FolderGlyph(modifier)
 
-        FileEntry.Kind.IMAGE -> ThumbnailImage(
-            url = api.thumbnailUrl(entry).toString(),
-            description = entry.name,
-            modifier = modifier,
-        )
+        FileEntry.Kind.IMAGE -> PhotoThumbnail(api, entry, modifier)
 
         FileEntry.Kind.VIDEO -> Box(modifier, contentAlignment = Alignment.Center) {
             // The server's frame where it has one or makes them itself, and
@@ -437,7 +437,7 @@ private fun Preview(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
                     url = api.thumbnailUrl(entry).toString(),
                     description = entry.name,
                     modifier = Modifier.fillMaxSize(),
-                    onError = { decodeHere = true },
+                    fallback = { decodeHere = true; true },
                 )
             } else {
                 VideoFrameThumbnail(api, entry, Modifier.fillMaxSize())
@@ -471,21 +471,49 @@ private fun Preview(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
  * AsyncImage, with the placeholder drawn underneath it, rather than
  * SubcomposeAsyncImage: a subcomposition per tile is the slow path Coil warns
  * against in a scrolling list, and every card on screen paid for one.
+ *
+ * A failure that may pass -- a timeout, a busy server -- is asked again twice,
+ * a little later each time ([PhotoThumbnails.isTransient]); it used to leave
+ * the icon until the folder was opened again. Whatever failure is left is
+ * offered to [fallback], which returns true if it will draw something else in
+ * the tile's place, and false to leave the icon.
  */
 @Composable
-private fun ThumbnailImage(url: String, description: String, modifier: Modifier, onError: (() -> Unit)? = null) {
+private fun ThumbnailImage(
+    url: String,
+    description: String,
+    modifier: Modifier,
+    fallback: ((Throwable) -> Boolean)? = null,
+) {
     val context = LocalContext.current
-    val request = remember(url) { ImageRequest.Builder(context).data(url).crossfade(true).build() }
-    var state by remember(url) { mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty) }
+    var attempt by remember(url) { mutableIntStateOf(0) }
+    var retrying by remember(url) { mutableStateOf(false) }
+    var handedOver by remember(url) { mutableStateOf(false) }
+    val request = remember(url, attempt) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .crossfade(true)
+            // A retry has to be a different request, or it is the one that failed.
+            .setParameter("attempt", attempt, memoryCacheKey = null)
+            .build()
+    }
+    var state by remember(request) { mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty) }
+    if (retrying) LaunchedEffect(request) {
+        delay(PhotoThumbnails.retryDelayMs(attempt))
+        retrying = false
+        attempt++
+    }
     Box(modifier, contentAlignment = Alignment.Center) {
         when (state) {
             AsyncImagePainter.State.Empty,
             is AsyncImagePainter.State.Loading -> SkeletonBlock(Modifier.fillMaxSize(), corner = 0.dp)
-            is AsyncImagePainter.State.Error -> Icon(
-                Icons.Default.InsertDriveFile, null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(28.dp),
-            )
+            is AsyncImagePainter.State.Error ->
+                if (retrying || handedOver) SkeletonBlock(Modifier.fillMaxSize(), corner = 0.dp)
+                else Icon(
+                    Icons.Default.InsertDriveFile, null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp),
+                )
             is AsyncImagePainter.State.Success -> Unit
         }
         AsyncImage(
@@ -495,10 +523,118 @@ private fun ThumbnailImage(url: String, description: String, modifier: Modifier,
             contentScale = ContentScale.Crop,
             onState = {
                 state = it
-                if (it is AsyncImagePainter.State.Error) onError?.invoke()
+                if (it is AsyncImagePainter.State.Error) {
+                    val e = it.result.throwable
+                    if (PhotoThumbnails.isTransient(e) && attempt < PhotoThumbnails.RETRIES) retrying = true
+                    else handedOver = fallback?.invoke(e) == true
+                }
             },
             modifier = Modifier.fillMaxSize(),
         )
+    }
+}
+
+/**
+ * A photo's tile: the server's thumbnail, or -- where the server will not
+ * make one -- a picture drawn here from the photo itself (see
+ * [PhotoThumbnails] for which failures lead where).
+ */
+@Composable
+private fun PhotoThumbnail(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
+    val url = api.thumbnailUrl(entry).toString()
+    var fromPhoto by remember(url) { mutableStateOf(PhotoThumbnails.refused(url)) }
+    if (fromPhoto) {
+        PhotoFromOriginal(api, entry, modifier)
+    } else {
+        ThumbnailImage(
+            url = url,
+            description = entry.name,
+            modifier = modifier,
+            fallback = { e ->
+                PhotoThumbnails.fromOriginal(e).also { refused ->
+                    if (refused) {
+                        PhotoThumbnails.markRefused(url)
+                        fromPhoto = true
+                    }
+                }
+            },
+        )
+    }
+}
+
+/**
+ * A photo the server would not make a thumbnail of, drawn from the photo.
+ *
+ * The same URL the viewer asks for, through the same loader, so the photo
+ * crosses the network once: opening it afterwards reads it from the disk
+ * cache this filled, and a photo already opened costs nothing here. It is
+ * decoded to the size the server makes its thumbnails -- a 200 MP photo
+ * becomes 512 px as it is read, not after -- whatever the size of the tile,
+ * so the picture offered to the server is as good as one it made itself; and
+ * as a still: a tile is a thumbnail, not a player.
+ *
+ * The picture is then offered to the server, which keeps it in place of the
+ * one it could not make, so the next phone, and the web app, are served a
+ * thumbnail like any other instead of the photo.
+ */
+@Composable
+private fun PhotoFromOriginal(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
+    val context = LocalContext.current
+    val url = remember(entry.path, entry.modified) { api.previewUrl(entry.path, entry.modified).toString() }
+    val request = remember(url) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .decoderFactory(BitmapFactoryDecoder.Factory())
+            // Down to the server's size, never up: a small photo stays small.
+            .size(PhotoThumbnails.MAX_EDGE_PX)
+            .scale(Scale.FIT)
+            // Read back as pixels to be sent: a hardware bitmap cannot be.
+            .allowHardware(false)
+            .crossfade(true)
+            .build()
+    }
+    var state by remember(request) { mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty) }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        when (val current = state) {
+            AsyncImagePainter.State.Empty,
+            is AsyncImagePainter.State.Loading -> SkeletonBlock(Modifier.fillMaxSize(), corner = 0.dp)
+            is AsyncImagePainter.State.Error -> Icon(
+                Icons.Default.InsertDriveFile, null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(28.dp),
+            )
+            is AsyncImagePainter.State.Success -> LaunchedEffect(url) {
+                contributePhoto(api, entry, current)
+            }
+        }
+        AsyncImage(
+            model = request,
+            contentDescription = entry.name,
+            contentScale = ContentScale.Crop,
+            onState = { state = it },
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+/**
+ * Offer the server a photo's picture, for it to keep in place of the
+ * thumbnail it could not make. Best effort, like [contributeFrame]: the tile
+ * is drawn either way.
+ *
+ * Only to a server that says it keeps them: one from before 5.4.1 keeps
+ * video frames only, and every photo offered to it was an upload refused.
+ */
+private suspend fun contributePhoto(api: CloudHubApi, entry: FileEntry, state: AsyncImagePainter.State.Success) {
+    if (!api.takesPhotoThumbnails) return
+    if (!PhotoThumbnails.mayContribute("photo:${entry.path}|${thumbnailVersion(entry.modified, entry.size)}")) return
+    try {
+        val encoded = webpOf(state, PhotoThumbnails.MAX_EDGE_PX, PhotoThumbnails.QUALITY) ?: return
+        api.contributeThumbnail(entry.path, encoded)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // Not kept this time; the tile is drawn all the same.
     }
 }
 
@@ -581,25 +717,36 @@ private fun VideoFrameThumbnail(api: CloudHubApi, entry: FileEntry, modifier: Mo
  */
 private suspend fun contributeFrame(api: CloudHubApi, entry: FileEntry, key: String, state: AsyncImagePainter.State.Success) {
     if (!VideoThumbnails.markContributed(key)) return
-    runCatching {
-        val encoded = withContext(Dispatchers.IO) {
-            val frame = state.result.drawable.toBitmap()
-            val (width, height) = VideoThumbnails.scaledSize(frame.width, frame.height)
-            if (width <= 0 || height <= 0) return@withContext null
-            val scaled = if (width == frame.width && height == frame.height) frame
-            else android.graphics.Bitmap.createScaledBitmap(frame, width, height, true)
-
-            val bytes = java.io.ByteArrayOutputStream()
-            @Suppress("DEPRECATION")
-            val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)
-                android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
-            else android.graphics.Bitmap.CompressFormat.WEBP
-            if (!scaled.compress(format, VideoThumbnails.QUALITY, bytes)) return@withContext null
-            android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP)
-        }
-        if (encoded != null) api.contributeVideoThumbnail(entry.path, encoded)
+    try {
+        val encoded = webpOf(state, VideoThumbnails.MAX_EDGE_PX, VideoThumbnails.QUALITY) ?: return
+        api.contributeThumbnail(entry.path, encoded)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // Best effort: see above.
     }
 }
+
+/**
+ * What [state] drew, as base64 WebP no larger than [maxEdge] on its longest
+ * side, for the server to keep. Null when there is nothing to send.
+ */
+private suspend fun webpOf(state: AsyncImagePainter.State.Success, maxEdge: Int, quality: Int): String? =
+    withContext(Dispatchers.Default) {
+        val picture = state.result.drawable.toBitmap()
+        val (width, height) = VideoThumbnails.scaledSize(picture.width, picture.height, maxEdge)
+        if (width <= 0 || height <= 0) return@withContext null
+        val scaled = if (width == picture.width && height == picture.height) picture
+        else android.graphics.Bitmap.createScaledBitmap(picture, width, height, true)
+
+        val bytes = java.io.ByteArrayOutputStream()
+        @Suppress("DEPRECATION")
+        val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)
+            android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
+        else android.graphics.Bitmap.CompressFormat.WEBP
+        if (!scaled.compress(format, quality, bytes)) return@withContext null
+        android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP)
+    }
 
 /**
  * A folder, tinted rather than grey.

@@ -979,6 +979,11 @@ if ($path === '/api/files/config') Http::json([
     // Who makes a video's thumbnail: this server, with ffmpeg, or the first
     // client to show the video.
     'videoThumbnails' => thumbs()->makesVideoFrames() ? 'server' : 'clients',
+    // A photo's is made here -- but one this server cannot make (over its
+    // decode limit, or a format its GD cannot read) is kept from the first
+    // client that draws the photo itself: see takesClientThumbnail(). Absent
+    // from servers before it, which a client reads as "do not offer".
+    'clientPhotoThumbnails' => true,
 ]);
 if ($path === '/api/files/list' && $method === 'GET') api_try(function()use($fs) {
     release_session_lock();
@@ -2127,8 +2132,12 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
 
         $f = $fs->existing($rel);
         if (!is_file($f))throw new RuntimeException('File not found', 404);
-        if (!ThumbnailService::isVideo($f)) {
-            throw new RuntimeException('Only video files take a browser-generated thumbnail', 400);
+        // A video's frame -- or, since Android 5.4.1, a photo's picture where
+        // this server cannot make one itself (too large to decode here, or a
+        // format its GD cannot read): see takesClientThumbnail(). A photo it
+        // can make a thumbnail of is still refused.
+        if (!ThumbnailService::isVideo($f) && !thumbs()->takesClientThumbnail($f)) {
+            throw new RuntimeException('Only video files, and photos this server cannot make a thumbnail of, take a client-made thumbnail', 400);
         }
         // The Android app before 5.2 sent one video's frame as the frame of
         // every video it showed (see ThumbnailService::FRAMES_EPOCH). It named

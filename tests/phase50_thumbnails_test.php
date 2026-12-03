@@ -710,9 +710,29 @@ $checks['the app draws thumbnails through a cache of their own'] =
     && str_contains($kt('ui/FileCards.kt'), 'imageLoader = CloudHubApp.thumbnailsOf(context),')
     && str_contains($kt('ui/PhotoPage.kt'), 'imageLoader = CloudHubApp.thumbnailsOf(context),')
     && str_contains($kt('ui/DuplicatesScreen.kt'), 'imageLoader = CloudHubApp.thumbnailsOf(LocalContext.current),');
-$checks['and opens the original only in the viewer'] =
+// The grid fills a tile from the photo itself only where the server has
+// refused that photo's thumbnail -- over its decode limit, or a format it
+// cannot read -- and then at the server's thumbnail size. Never for a failure
+// to reach the server: that is retried, and fetching photos of several
+// megabytes in place of 30 KB thumbnails would only make it worse.
+$cards = $kt('ui/FileCards.kt');
+$photoRules = $kt('ui/PhotoThumbnails.kt');
+$checks['and opens the original only in the viewer, or for a photo the server will not thumbnail'] =
     str_contains($kt('ui/PhotoPage.kt'), 'api.previewUrl(entry.path, entry.modified)')
-    && !str_contains($kt('ui/FileCards.kt'), 'previewUrl(');
+    && substr_count($cards, 'previewUrl(') === 1
+    && preg_match('/private fun PhotoFromOriginal\([^)]*\) \{\s+val context = LocalContext\.current\s+val url = remember\(entry\.path, entry\.modified\) \{ api\.previewUrl\(/', $cards) === 1
+    && substr_count($cards, 'PhotoFromOriginal(api, entry, modifier)') === 1
+    && str_contains($cards, 'PhotoThumbnails.fromOriginal(e).also { refused ->')
+    && str_contains($cards, '.size(PhotoThumbnails.MAX_EDGE_PX)')
+    && str_contains($photoRules, 'if (isTransient(e)) return false')
+    && str_contains($photoRules, 'return status != 400 && status != 401 && status != 403 && status != 404');
+$checks['a photo the server cannot thumbnail takes the picture a client drew'] =
+    str_contains($index, "if (!ThumbnailService::isVideo(\$f) && !thumbs()->takesClientThumbnail(\$f)) {")
+    && str_contains($index, "'clientPhotoThumbnails' => true,")
+    && str_contains($read('src/Services/ThumbnailService.php'), 'public function takesClientThumbnail(string $file): bool')
+    // Offered only to a server that says it keeps them.
+    && str_contains($cards, 'if (!api.takesPhotoThumbnails) return')
+    && str_contains($kt('net/CloudHubApi.kt'), 'takesPhotoThumbnails = config.clientPhotoThumbnails');
 $checks['videos are asked for, made and scanned here where there is ffmpeg'] =
     str_contains($index, "\$entry['hasThumbnail'] = thumbs()->hasFrame(\$file) || thumbs()->mayMakeFrame(\$file);")
     && str_contains($index, "if (!\$thumbs->makesVideoFrames())throw new RuntimeException('No thumbnail has been generated for this video yet', 404);")

@@ -404,6 +404,12 @@ data class ServerConfigInfo(
     val thumbnailFormat: Int? = null,
     /** Present when the server can make thumbnails ahead of time; see ThumbnailScanProgress. */
     val thumbnailScanSeconds: Int? = null,
+    /**
+     * The server keeps a client's picture of a photo it cannot make a
+     * thumbnail of itself: one over its decode limit, or in a format it
+     * cannot read. Absent before 5.4.1, whose servers keep video frames only.
+     */
+    val clientPhotoThumbnails: Boolean = false,
 )
 
 /**

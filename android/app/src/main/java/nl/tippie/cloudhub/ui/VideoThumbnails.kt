@@ -52,11 +52,11 @@ object VideoThumbnails {
      * Never upscaled -- a 320px frame stays 320px rather than being blown up
      * and sent as a bigger file that shows no more.
      */
-    fun scaledSize(width: Int, height: Int): Pair<Int, Int> {
+    fun scaledSize(width: Int, height: Int, maxEdge: Int = MAX_EDGE_PX): Pair<Int, Int> {
         if (width <= 0 || height <= 0) return 0 to 0
         val longest = maxOf(width, height)
-        if (longest <= MAX_EDGE_PX) return width to height
-        val factor = MAX_EDGE_PX.toDouble() / longest
+        if (longest <= maxEdge) return width to height
+        val factor = maxEdge.toDouble() / longest
         return maxOf(1, Math.round(width * factor).toInt()) to
             maxOf(1, Math.round(height * factor).toInt())
     }

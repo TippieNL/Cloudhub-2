@@ -148,14 +148,16 @@ $checks['a file too big to fetch whole gets the icon instead'] =
 // The API method existed and nothing called it: every device decoded its own
 // frame, every time, forever.
 $checks['the decoded frame is handed back to the server'] =
-    str_contains($cards, 'api.contributeVideoThumbnail(entry.path, encoded)')
+    str_contains($cards, 'api.contributeThumbnail(entry.path, encoded)')
     // Remembered by the frame's own key -- path and version -- and only
     // until the folder is listed again.
     && str_contains($cards, 'VideoThumbnails.markContributed(key)');
+// Caught, all but cancellation: a scroll away is not swallowed as a failure.
 $checks['a thumbnail that could not be stored is not an error'] =
-    str_contains($cards, 'runCatching {');
+    (bool)preg_match('#private suspend fun contributeFrame.*?catch \\(e: CancellationException\\) \\{\\s*throw e.*?catch \\(_: Exception\\)#s', $cards);
 $checks['the frame is scaled to something the server accepts'] =
-    str_contains($cards, 'VideoThumbnails.scaledSize(frame.width, frame.height)')
+    str_contains($cards, 'webpOf(state, VideoThumbnails.MAX_EDGE_PX, VideoThumbnails.QUALITY)')
+    && str_contains($cards, 'VideoThumbnails.scaledSize(picture.width, picture.height, maxEdge)')
     && str_contains($thumbs, 'const val MAX_EDGE_PX = 640');
 
 /* --- what the cache costs, shown ------------------------------------------- */

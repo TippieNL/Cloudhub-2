@@ -240,6 +240,7 @@ class FilesViewModel(
             try {
                 val entries = api.list(path)
                 VideoThumbnails.forgetContributions()
+                PhotoThumbnails.forgetContributions()
                 _state.update { it.copy(path = path, entries = entries, load = LoadState.READY) }
             } catch (e: CancellationException) {
                 // Replaced by a newer folder: that one says what is on screen.

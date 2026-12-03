@@ -355,6 +355,52 @@ scenario('a thumbnail is upright and never a memory bomb', function () use ($cli
 });
 
 /*
+ * A photo this server cannot make a thumbnail of -- too large to decode here,
+ * or a format its GD cannot read -- had none anywhere: the gallery showed an
+ * icon while the photo opened fine. It now takes one from a client that could
+ * decode it, the way a video takes a frame. A photo the server can draw takes
+ * none, so no client can replace the server's picture of an ordinary photo.
+ */
+scenario('a photo too large to thumbnail here takes one from a client', function () use ($client, $scratch) {
+    if (!extension_loaded('gd') || !function_exists('imagewebp')) { check('GD with WebP is available', true); return; }
+    $put = function (string $name, string $bytes) use ($client, $scratch): void {
+        $init = $client->post('/api/uploads/init', ['targetPath' => $scratch, 'name' => $name, 'size' => strlen($bytes),
+            'uploadId' => 'given'.bin2hex(random_bytes(6)), 'conflict' => 'overwrite']);
+        $client->putChunk((string)($init->json['id'] ?? ''), 0, $bytes);
+        $client->post('/api/uploads/complete', ['id' => (string)($init->json['id'] ?? '')]);
+    };
+
+    // 9000x6000, one bit deep: 54 megapixels, a 108 MP phone photo's kind of
+    // over the limit, in a few kilobytes. The header is all that is read.
+    $chunk = fn(string $type, string $data): string => pack('N', strlen($data)).$type.$data.pack('N', crc32($type.$data));
+    $put('panorama.png', "\x89PNG\r\n\x1a\n".$chunk('IHDR', pack('NNCCCCC', 9000, 6000, 1, 0, 0, 0, 0))
+        .$chunk('IDAT', (string)gzcompress(str_repeat("\0".str_repeat("\0", 1125), 6000), 9)).$chunk('IEND', ''));
+    $path = $scratch.'/panorama.png';
+    $before = $client->get('/api/thumbnail', ['path' => $path]);
+    check('the server will not make it', $before->status === 422, $before->describe());
+
+    $im = imagecreatetruecolor(512, 341);
+    imagefill($im, 0, 0, imagecolorallocate($im, 0, 160, 0));
+    ob_start(); imagewebp($im, null, 80); $webp = (string)ob_get_clean();
+    $given = $client->post('/api/thumbnail/video', ['path' => $path, 'image' => base64_encode($webp)]);
+    check('a client may give it one', $given->status === 200 && ($given->json['stored'] ?? null) === true, $given->describe());
+
+    $after = $client->get('/api/thumbnail', ['path' => $path]);
+    $shown = $after->status === 200 ? @imagecreatefromstring($after->body) : false;
+    check('and that is its thumbnail from then on', $shown !== false && imagesx($shown) === 512 && imagesy($shown) === 341,
+        $shown ? imagesx($shown).'x'.imagesy($shown) : $after->describe());
+
+    $again = $client->post('/api/thumbnail/video', ['path' => $path, 'image' => base64_encode($webp)]);
+    check('the first one given is kept', $again->status === 200 && ($again->json['stored'] ?? null) === false, $again->describe());
+
+    $small = imagecreatetruecolor(64, 48);
+    ob_start(); imagepng($small); $png = (string)ob_get_clean();
+    $put('ordinary.png', $png);
+    $refused = $client->post('/api/thumbnail/video', ['path' => $scratch.'/ordinary.png', 'image' => base64_encode($webp)]);
+    check('a photo the server can draw takes no picture from a client', $refused->status === 400, $refused->describe());
+});
+
+/*
  * The web client asks with HEAD before it hands a download to the browser's
  * own download manager, so a missing file is reported instead of saved as a
  * "file" holding a JSON error -- and the HEAD must not read the file.
