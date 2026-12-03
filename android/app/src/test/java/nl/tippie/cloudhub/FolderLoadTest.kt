@@ -1,9 +1,12 @@
 package nl.tippie.cloudhub
 
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -47,8 +50,11 @@ class FolderLoadTest {
     private val slowAsked = CountDownLatch(1)
     private val slowAnswered = CountDownLatch(1)
 
-    /** Every folder asked for, in order. */
+    /** Every folder asked for, in order: listings only, not the favorites a refresh fetches too. */
     private val asked = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
+    /** Every model a test made, so tearDown can wait for what each still has in flight. */
+    private val models = java.util.concurrent.ConcurrentLinkedQueue<FilesViewModel>()
     @Volatile private var brokenFails = true
 
     @Before fun setUp() {
@@ -63,6 +69,19 @@ class FolderLoadTest {
 
     @After fun tearDown() {
         slowGate.countDown()
+        // Every request answered while Main is still there. One that comes
+        // back after resetMain resumes onto no dispatcher at all -- a
+        // listing that was cancelled still finishes its blocking call -- and
+        // that error is reported against whichever coroutine test runs next.
+        runBlocking {
+            withTimeout(10_000) {
+                while (true) {
+                    val running = models.flatMap { it.viewModelScope.coroutineContext.job.children.toList() }
+                    if (running.isEmpty()) break
+                    running.joinAll()
+                }
+            }
+        }
         server.close()
         workers.shutdownNow()
         Dispatchers.resetMain()
@@ -77,15 +96,22 @@ class FolderLoadTest {
         val query = target.substringAfter('?', "").split('&').associate {
             it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
         }
+        // The app names the route in the query, as the server's index.php reads it.
+        val route = query["route"]
         val folder = query["path"] ?: "/"
-        asked += folder
-        val (status, body) = when (folder) {
-            "/slow" -> {
+        // A refresh fetches the favorites as well, with no path: counted as
+        // a listing of "/", it made the count below depend on which request
+        // the server happened to read first.
+        if (route == "/api/files/list") asked += folder
+        val (status, body) = when {
+            route == "/api/favorites" -> 200 to """{"favorites":[],"limit":100}"""
+            route != "/api/files/list" -> 404 to """{"error":{"code":"NOT_FOUND","message":"No such route"}}"""
+            folder == "/slow" -> {
                 slowAsked.countDown()
                 slowGate.await(10, TimeUnit.SECONDS)
                 200 to listing(folder, "late.txt")
             }
-            "/broken" ->
+            folder == "/broken" ->
                 if (brokenFails) 500 to """{"error":{"code":"BOOM","message":"It broke"}}"""
                 else 200 to listing(folder, "mended.txt")
             else -> 200 to listing(folder, "here.txt")
@@ -107,7 +133,7 @@ class FolderLoadTest {
                 override fun isPinned(fingerprint: String) = false
             }),
         )
-    )
+    ).also { models += it }
 
     private fun FilesViewModel.await(what: (FilesState) -> Boolean): FilesState =
         runBlocking { withTimeout(10_000) { state.first(what) } }
