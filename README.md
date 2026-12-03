@@ -85,7 +85,8 @@ Every photo in the store has a thumbnail of its own: a WebP no larger than
 512 px on its longer side, made once by the server with GD and kept. Galleries
 — the web grid, the Android grid, the duplicate finder, the photo viewer's
 placeholder — only ever load thumbnails; the original is fetched only when a
-photo is opened.
+photo is opened, or by the Android app for a photo the server will not make a
+thumbnail of (see **Photos the server cannot thumbnail**).
 
 ### Where they live
 
@@ -128,11 +129,44 @@ is made again the next time it is shown. Two details keep that true:
 A file that cannot be decoded — not really an image, damaged, or declaring
 more than 50 megapixels — gets a `.failed` marker beside where its thumbnail
 would be, stamped with the same time, and is answered `415` or `422` without
-being decoded again until the file changes. It still lists with its icon, and
-still opens and downloads. (The 50-megapixel cap is measured from the header:
+being decoded again until the file changes. It still lists, and still opens
+and downloads. (The 50-megapixel cap is measured from the header:
 GD holds a decoded image at up to four bytes a pixel whatever the file's size,
 so a 285 KB PNG declaring 10000x10000 pixels took one request to 704 MB, and
 `memory_limit` does not see the system libgd's allocations.)
+
+### Photos the server cannot thumbnail
+
+Some photos the server cannot make a thumbnail of. Those over the 50-megapixel
+cap are refused: a phone's 50 MP mode can come out a hair over it (8160x6144),
+and 108 and 200 MP modes and panoramas are well over. So are formats its GD
+cannot read, which means AVIF on most Debian and Ubuntu builds, and files whose
+content is not what their name says, such as an iPhone HEIC saved as `.jpg`.
+The phone decodes all of these without trouble, so the viewer showed the photo
+while its tile in the grid showed a file icon for good.
+
+Since Android 5.4.1, such a tile draws the photo itself, decoded straight down
+to 512 px. It asks for the same URL as the viewer, through the same cache, so
+opening the photo in the next few minutes reads it from that cache rather than
+fetching it again.
+The picture is then offered back to the server, which keeps it as that photo's
+thumbnail, so the next phone and the web grid get an ordinary thumbnail. Only
+the first picture offered is kept, until the photo changes. Only photos the
+server cannot thumbnail itself take one: a client never replaces a thumbnail
+the server can make. The server says it accepts these with
+`"clientPhotoThumbnails": true` in `/api/files/config`, and the app offers
+nothing to a server that does not. Against an older server the tile is still
+drawn, but the photo is fetched again in each session that shows it, once the
+5-minute cache on previews runs out, so updating the server is what makes this
+a one-time cost.
+
+A thumbnail that failed for a reason that may pass, such as a timeout or a busy
+or restarting server (`408`, `429`, `502`–`504`), is asked for again twice,
+after 1.5 and 4 seconds. It used to stay an icon until the folder was opened
+again. That never leads to fetching the photo: several megabytes in place of a
+30 KB thumbnail would only make a poor connection worse. Nor does a `400` (a
+type the server makes no thumbnails of, such as SVG, which the app cannot draw
+either), `401`, `403` or `404`.
 
 Where a thumbnail is made but cannot be kept — no room, nowhere to write, or
 storage that will not set a file's time, which some Android storage refuses —
@@ -712,6 +746,28 @@ it.
 CloudHub is a PHP server, so the app is a **client**: it asks for your server's
 address on first launch and remembers it. One APK works for any deployment.
 
+### The server address
+
+Type it as you would in a browser: `files.example.com`, `192.168.1.10:8080`,
+or with `https://` or `http://` in front. An address typed without a scheme is
+tried over https first. If https finds nothing there that speaks it, and the
+address is on a private network, it is tried again over plain http. That means
+a home server on the LAN or reached over a VPN or Tailscale: `10.x`, `172.16–31.x`,
+`192.168.x`, Tailscale's `100.64–127.x`, IPv6 ULA, `localhost`, a name with no
+dot, and `.local`, `.lan`, `.home.arpa`, `.internal` and `.ts.net` names. Over
+Tailscale the connection is encrypted by the tunnel anyway.
+
+A public address is never tried over http unless you type `http://` yourself,
+since your password would then cross the internet unencrypted. Instead the
+error says to type `http://` in front, and what that costs. Nor does a
+certificate question or a timeout ever lead to http. Before 5.4.1 a bare
+`100.101.102.103:8080` for a plain-http server failed with "Unable to parse TLS
+packet header". Other failures are now in words too: no server by that name,
+no answer in time, nothing on that port, a certificate made out to another
+name. Something that answers but is not a CloudHub, such as another web
+server's page or another program's JSON, is no longer taken for one: a CloudHub
+answers with its CSRF token, or refuses in its own error format.
+
 ### Why native rather than a WebView
 
 The first Android build wrapped the web app in a WebView. That works, but a
@@ -797,6 +853,13 @@ menu and the selection bar sent a folder, and everything in it, to the trash
 on one tap. Both now say what is going ("Delete Holiday?", "Delete 12
 items?"). **Empty** in the trash is the one delete that cannot be undone, and
 it now asks as well.
+
+**Every photo gets a picture.** A photo the server will not make a thumbnail
+of — over its 50-megapixel cap, or in a format its GD cannot read — showed a
+file icon in the grid while the viewer opened it fine. Since 5.4.1 its tile is
+drawn from the photo itself, and a thumbnail that failed for a reason that may
+pass is asked for again before the icon is drawn. See **Photos the server
+cannot thumbnail** under Thumbnails.
 
 **A PDF opens.** A file with no viewer in the app (a PDF, a text file, a
 document) is handed to an app on the phone that has one. Before 5.4 that app was
@@ -1599,9 +1662,13 @@ with no emulator:
 Those tests sign in and exercise the chunked upload — including interrupting
 one and resuming it from the server's offset — plus download, rename, move,
 copy, search, trash and restore, share create and revoke, a photo's thumbnail
-(a 512 px WebP, served cacheable for good, the photo untouched), and the
-thumbnail scan run to done twice, the second time making nothing. Without
-`CLOUDHUB_TEST_URL` they skip, so an ordinary build stays green.
+(a 512 px WebP, served cacheable for good, the photo untouched), a photo over
+the server's cap taking the picture the app drew (and a photo the server can
+thumbnail refusing one), and the thumbnail scan run to done twice, the second
+time making nothing. Without `CLOUDHUB_TEST_URL` they skip, so an ordinary build
+stays green. The setup screen's search for a server runs without one, against
+a plain-http server on a local socket: found from its bare address, and a
+plain-http server that is not a CloudHub not taken for one.
 
 Two-step verification has live tests of its own, against a server that writes
 its text messages to the development outbox rather than sending them:
@@ -1650,12 +1717,14 @@ Which key signed what, by certificate SHA-256 (`apksigner verify --print-certs`)
 | 4.5 – 5.2 | `a08484d6…96511130` |
 | 4.8 of PR #9 (two-step codes by email, built from 4.7) | `ac0ba564…bc7c7ca6` |
 | 5.3 | `36844370…0e34c905` |
-| 5.4 | `f5236cfd…5d3d3e6a` |
+| 5.4, 5.4.1 | `f5236cfd…5d3d3e6a` |
 
 No earlier key was available where 5.3 was built, nor where 5.4 was, so each
-installs only after the app on the phone is uninstalled. Keep 5.4's
-`keystore.jks` and `keystore.properties`, and put them back in `android/` before
-building the next version, so that it installs as an update.
+installs only after the app on the phone is uninstalled. 5.4.1 is signed with
+5.4's key, so it installs over 5.4 as an update and keeps what the app holds on
+the phone. Keep that `keystore.jks` and `keystore.properties`, and put them back
+in `android/` before building the next version, so that it installs as an
+update too.
 
 An APK already built can be moved onto a key you kept instead. Signing it again
 replaces the signature it has:
