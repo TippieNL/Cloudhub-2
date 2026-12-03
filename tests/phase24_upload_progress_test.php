@@ -63,7 +63,18 @@ $checks['the progress the worker already published is now read'] =
     && str_contains($tracker, 'progress?.getString("id")');
 // The queue file is not observable on its own; the progress flow is the signal.
 $checks['the queue is re-read on every tick, not only on state changes'] =
-    str_contains($tracker, 'LaunchedEffect(infos, infos?.progress)');
+    str_contains($tracker, 'LaunchedEffect(infos, infos?.progress, reread)');
+// ...off the main thread: two files read and parsed per tick.
+$checks['the queue is read off the main thread'] =
+    str_contains($tracker, 'withContext(Dispatchers.IO) { queue.all() to queue.failures() }');
+// With nothing uploading, no tick comes: Dismiss has to ask for the re-read.
+$checks['dismissed refusals leave the screen at once'] =
+    str_contains($files, 'onDismissFailures = { onDismissUploadFailures(); failuresDismissed++ }')
+    && str_contains($files, 'rememberUploadState(reread = failuresDismissed)');
+// A report per chunk was a database write and a notification every few dozen
+// milliseconds on a fast network.
+$checks['progress is reported a few times a second, and always at the end'] =
+    str_contains($uploads, 'if (offset >= item.size || now - reportedAt >= PROGRESS_EVERY_MS)');
 // A flow built during composition is a new subscription on every
 // recomposition -- and the tracker recomposes on every chunk.
 $checks['the progress flow is built once, not per recomposition'] =

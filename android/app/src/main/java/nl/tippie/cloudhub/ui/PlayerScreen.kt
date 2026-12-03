@@ -29,6 +29,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -263,6 +266,26 @@ fun PlayerScreen(
             delay(5_000)
             if (player.isPlaying) settings.rememberResumePosition(entry.path, player.currentPosition)
         }
+    }
+
+    /*
+     * Putting the app away pauses a video. Nobody is watching it -- the
+     * sound went on playing from a phone in a pocket, and the film went on
+     * using the network -- and the place it got to is written down now, since
+     * an app in the background may be stopped before it is ever closed.
+     * Sound alone plays on: that is listening, and needs no screen.
+     */
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event != Lifecycle.Event.ON_STOP) return@LifecycleEventObserver
+            if (player.playbackState != Player.STATE_ENDED) {
+                settings.rememberResumePosition(entry.path, player.currentPosition)
+            }
+            if (entry.kind != FileEntry.Kind.AUDIO) player.pause()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     /*

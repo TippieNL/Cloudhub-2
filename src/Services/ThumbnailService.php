@@ -715,9 +715,31 @@ final class ThumbnailService
     }
 
     /**
+     * Whether a photo's thumbnail may come from a client: one this server
+     * cannot make itself. Too many pixels to decode here (MAX_SOURCE_PIXELS,
+     * or the memory limit), a format its GD cannot read -- AVIF, on most
+     * Debian and Ubuntu builds -- a header it cannot read, or a failure it has
+     * already recorded for this version of the file.
+     *
+     * Those photos used to have no thumbnail anywhere: the gallery showed an
+     * icon while the photo itself opened fine, since the phone or the browser
+     * decodes what GD could not. A photo this server can make a thumbnail of
+     * takes none, so a client can never put its own picture in place of the
+     * server's.
+     */
+    public function takesClientThumbnail(string $file): bool
+    {
+        if (!self::isImage($file)) return false;
+        if (!self::canDecode(self::extensionOf($file))) return true;
+        if ($this->knownFailure($file) !== null) return true;
+        $size = @getimagesize($file);
+        return $size === false || !self::sourceFits((int)$size[0], (int)$size[1]);
+    }
+
+    /**
      * Keep a video's frame, decoded and sent by a client -- for a server with
-     * no ffmpeg, or a video its ffmpeg could not read. False when it cannot be
-     * kept.
+     * no ffmpeg, or a video its ffmpeg could not read -- or a photo's picture
+     * where takesClientThumbnail() says so. False when it cannot be kept.
      */
     public function storeFrame(string $file, string $webp): bool
     {

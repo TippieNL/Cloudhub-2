@@ -67,6 +67,13 @@ class CloudHubApi(
     @Volatile var onThumbnailFormat: ((Int?) -> Unit)? = null
 
     /**
+     * Whether the server keeps a picture of a photo drawn here, where it
+     * cannot make that photo's thumbnail itself: from the config, so false
+     * until it has been read, and for a server from before 5.4.1.
+     */
+    @Volatile var takesPhotoThumbnails: Boolean = false
+
+    /**
      * A thumbnail, never the original: a 512 px WebP the server makes once and
      * keeps. The file's modified time and size and the server's thumbnail
      * format are in the URL, so a replaced file or a new format is a new URL --
@@ -212,6 +219,7 @@ class CloudHubApi(
 
     suspend fun config(): ServerConfigInfo =
         get<ServerConfigInfo>("/api/files/config") { decode(it) }.also { config ->
+            takesPhotoThumbnails = config.clientPhotoThumbnails
             if (config.thumbnailFormat != thumbnailFormat) {
                 thumbnailFormat = config.thumbnailFormat
                 onThumbnailFormat?.invoke(config.thumbnailFormat)
@@ -403,8 +411,13 @@ class CloudHubApi(
         response.body ?: throw ApiError(response.code, "EMPTY", "The server sent no content.")
     }
 
-    /** Hand a locally decoded video frame back, so the web app benefits too. */
-    suspend fun contributeVideoThumbnail(path: String, webpBase64: String): SimpleResult =
+    /**
+     * Hand a thumbnail made here back to the server, so the web app and other
+     * devices benefit too: a video's frame, or a photo's picture where the
+     * server could not make one (a server from before 5.4.1 takes frames only).
+     * The route keeps its old name: older servers know it by that.
+     */
+    suspend fun contributeThumbnail(path: String, webpBase64: String): SimpleResult =
         postJson("/api/thumbnail/video",
             """{"path":${str(path)},"image":${str(webpBase64)}}""") { decode(it) }
 

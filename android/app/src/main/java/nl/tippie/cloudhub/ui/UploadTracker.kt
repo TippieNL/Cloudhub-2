@@ -33,8 +33,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import nl.tippie.cloudhub.work.QueuedUpload
 import nl.tippie.cloudhub.work.UploadFailure
 import nl.tippie.cloudhub.work.UploadQueue
@@ -59,7 +61,13 @@ data class UploadState(
  * observable: every tick is a reason to re-read it.
  */
 @Composable
-fun rememberUploadState(): UploadState {
+fun rememberUploadState(
+    /**
+     * Changed to read the queue again with nothing uploading -- after the
+     * refusals are dismissed, which no worker reports.
+     */
+    reread: Int = 0,
+): UploadState {
     val context = LocalContext.current
     val queue = remember(context) { UploadQueue(context) }
     val work = remember(context) { WorkManager.getInstance(context) }
@@ -80,13 +88,13 @@ fun rememberUploadState(): UploadState {
 
     // Keyed on the progress data as well as the info, so every chunk re-reads
     // the queue rather than only every state change.
-    LaunchedEffect(infos, infos?.progress) {
+    LaunchedEffect(infos, infos?.progress, reread) {
         val progress = infos?.progress
         val currentId = progress?.getString("id")
         val sent = progress?.getLong("sent", 0L) ?: 0L
 
-        val queued = queue.all()
-        val failures = queue.failures()
+        // Two files read and parsed: not on the main thread, once per tick.
+        val (queued, failures) = withContext(Dispatchers.IO) { queue.all() to queue.failures() }
         val remainingBytes = queued.sumOf { it.size.coerceAtLeast(0) }
 
         if (queued.isEmpty()) {

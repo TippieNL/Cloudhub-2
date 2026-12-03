@@ -98,6 +98,27 @@ class FileSortTest {
         assertEquals(listing, state.entries)
     }
 
+    @Test fun `a state changed for anything else is not sorted again`() {
+        // A selection, a snackbar, a star: each is a new state over the same
+        // listing, and each used to sort the whole folder again.
+        val state = FilesState(entries = listing, sort = Sort.NATURAL)
+        assertSame(state.visible, state.copy(selected = setOf("/Holiday/Image 2.jpg")).visible)
+        assertSame(state.visible, state.copy(message = "Renamed").visible)
+    }
+
+    @Test fun `typing into the filter narrows the sorted folder rather than sorting it again`() {
+        val state = FilesState(entries = listing, sort = Sort.NATURAL)
+        val narrowed = state.copy(query = "image").visible
+        assertEquals(listOf("image 1.jpg", "Image 2.jpg", "Image 10.jpg"), narrowed.map { it.name })
+        assertEquals(state.visible.filter { it.name.contains("image", ignoreCase = true) }, narrowed)
+    }
+
+    @Test fun `a path listed twice is shown once`() {
+        // The grid is keyed by path, and a key used twice would crash it.
+        val twice = listing + listing.first()
+        assertEquals(listing.size, FilesState(entries = twice).visible.size)
+    }
+
     @Test fun `a state is sorted once, however often it is read`() {
         val state = FilesState(entries = listing, sort = Sort.NATURAL)
         assertSame(state.visible, state.visible)

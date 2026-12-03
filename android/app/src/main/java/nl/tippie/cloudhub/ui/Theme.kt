@@ -173,9 +173,12 @@ fun CloudHubTheme(choice: ThemeChoice = ThemeChoice.SYSTEM, content: @Composable
     }
 
     CompositionLocalProvider(LocalReduceMotion provides reduceMotion) {
-        MaterialTheme(
-            colorScheme = if (ThemeChoice.resolve(choice, isSystemInDarkTheme())) Dark else Light,
-            content = content,
-        )
+        // One shimmer clock for every placeholder in the app (see ShimmerClock).
+        ProvideShimmer {
+            MaterialTheme(
+                colorScheme = if (ThemeChoice.resolve(choice, isSystemInDarkTheme())) Dark else Light,
+                content = content,
+            )
+        }
     }
 }

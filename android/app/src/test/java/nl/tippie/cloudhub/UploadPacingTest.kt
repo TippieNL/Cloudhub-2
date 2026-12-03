@@ -85,6 +85,16 @@ class UploadPacingTest {
     }
 
     @Test
+    fun `media left open behind the home screen is not being watched`() {
+        ForegroundMedia.enter()
+        ForegroundMedia.shown(false)
+        assertFalse(ForegroundMedia.inUse)
+        // Back on screen, still open: watched again.
+        ForegroundMedia.shown(true)
+        assertTrue(ForegroundMedia.inUse)
+    }
+
+    @Test
     fun `an unbalanced leave does not stop a later screen counting`() {
         ForegroundMedia.leave()
         ForegroundMedia.leave()

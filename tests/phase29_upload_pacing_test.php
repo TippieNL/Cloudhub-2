@@ -26,6 +26,7 @@ $worker = $readKt('work/Uploads.kt');
 $player = $readKt('ui/PlayerScreen.kt');
 $viewer = $readKt('ui/ViewerScreens.kt');
 $tests = $read('android/app/src/test/java/nl/tippie/cloudhub/UploadPacingTest.kt');
+$main = $readKt('MainActivity.kt');
 $index = $read('public/index.php');
 $http = $read('tests/http/run.php');
 
@@ -33,9 +34,13 @@ $checks = [];
 
 /* --- the rules ------------------------------------------------------------- */
 
+// Open, and on screen: a viewer left open behind the home screen is not being
+// watched, and held uploads at a crawl until it was closed.
 $checks['there is a signal for what is on screen'] =
     str_contains($pacing, 'object ForegroundMedia')
-    && str_contains($pacing, 'val inUse: Boolean get() = open.get() > 0');
+    && str_contains($pacing, 'val inUse: Boolean get() = onScreen && open.get() > 0')
+    && str_contains($main, 'ForegroundMedia.shown(true)')
+    && str_contains($main, 'ForegroundMedia.shown(false)');
 // A flag would be wrong: the player can be opened over the viewer, and the
 // second screen closing must not say the coast is clear.
 $checks['two open screens are counted, not flagged'] =
