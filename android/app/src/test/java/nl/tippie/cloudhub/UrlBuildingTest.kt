@@ -146,4 +146,31 @@ class UrlBuildingTest {
         assertTrue(ServerAddress.isInsecure("http://192.168.1.10:8000"))
         assertTrue(!ServerAddress.isInsecure("https://files.example.com"))
     }
+
+    @Test fun `a typed scheme is told from one the app added`() {
+        assertTrue(ServerAddress.hasScheme("http://100.101.102.103:8080"))
+        assertTrue(ServerAddress.hasScheme("  HTTPS://files.example.com"))
+        assertTrue(!ServerAddress.hasScheme("100.101.102.103:8080"))
+        assertTrue(!ServerAddress.hasScheme("files.example.com/https://"))
+        assertEquals("http://100.101.102.103:8080/cloud", ServerAddress.plainHttp("https://100.101.102.103:8080/cloud"))
+    }
+
+    @Test fun `addresses on a LAN, a VPN or a tailnet are private`() {
+        for (host in listOf(
+            "100.101.102.103", "100.64.0.1", "100.127.255.254",        // Tailscale, and carrier-grade NAT
+            "10.0.0.5", "172.16.0.1", "172.31.255.1", "192.168.1.10", "169.254.10.1", "127.0.0.1",
+            "::1", "fd7a:115c:a1e0::1", "fc00::1", "fe80::1", "[fd7a:115c:a1e0::1]",
+            "localhost", "nas", "NAS.local", "box.lan", "server.home.arpa", "files.internal",
+            "nas.tail1234.ts.net", "nas.ts.net.",
+        )) assertTrue(ServerAddress.isPrivate(host), host)
+    }
+
+    @Test fun `addresses on the internet are not`() {
+        for (host in listOf(
+            "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.169.0.1",
+            "2001:db8::1", "2a00:1450::200e",
+            "files.example.com", "192.168.1.10.example.com", "local.example.com", "ts.net.example.com",
+            "1.2.3", "300.1.1.1", "",
+        )) assertTrue(!ServerAddress.isPrivate(host), host)
+    }
 }

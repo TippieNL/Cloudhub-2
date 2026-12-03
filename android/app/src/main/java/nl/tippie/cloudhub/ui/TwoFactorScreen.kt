@@ -19,11 +19,13 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Sms
-import androidx.compose.material.icons.filled.SmsFailed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -41,15 +43,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import nl.tippie.cloudhub.net.CodeChannel
 import nl.tippie.cloudhub.net.TwoFactorOverview
 
 /**
- * Settings > Two-step verification: on or off, the number codes go to, and
- * the recovery codes -- the same choices as the web app's Security dialog,
- * over the same calls.
+ * Settings > Two-step verification: on or off, the address or number codes go
+ * to, and the recovery codes -- the same choices as the web app's Security
+ * dialog, over the same calls.
  *
- * Each change asks for the current password here and for a texted code from
- * the server, so a phone left unlocked is not enough to turn it off.
+ * Each change asks for the current password here and for a code from the
+ * server, so a phone left unlocked is not enough to turn it off.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,17 +106,20 @@ fun TwoFactorScreen(
                 TwoFactorStep.Summary -> ui.overview?.let { Actions(it, ui.busy, model::begin) }
                 is TwoFactorStep.Start -> StartForm(step, ui, model)
                 is TwoFactorStep.Code -> CodeStepForm(step, ui.busy, model)
-                is TwoFactorStep.Codes -> RecoveryCodes(
-                    codes = step.codes,
-                    onCopy = { copyCodes(context, TwoFactorText.codesNote(step.codes, username, server)) },
-                    onShare = { shareCodes(context, TwoFactorText.codesNote(step.codes, username, server)) },
-                    onDone = model::codesSaved,
-                )
+                is TwoFactorStep.Codes -> {
+                    val channel = ui.overview?.codeChannel
+                    RecoveryCodes(
+                        codes = step.codes,
+                        help = TwoFactorText.recoveryHelp(channel),
+                        onCopy = { copyCodes(context, TwoFactorText.codesNote(step.codes, username, server, channel)) },
+                        onShare = { shareCodes(context, TwoFactorText.codesNote(step.codes, username, server, channel)) },
+                        onDone = model::codesSaved,
+                    )
+                }
             }
 
             Text(
-                "Codes come by text message. That protects your account from a stolen password, but not from " +
-                    "someone who takes over your phone number, so keep your recovery codes somewhere safe.",
+                TwoFactorText.footer(ui.overview),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 28.dp, vertical = 16.dp),
@@ -144,7 +150,7 @@ private fun StatusCard(ui: TwoFactorUi) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Column(Modifier.weight(1f)) {
-                Text("Code by text message", style = MaterialTheme.typography.bodyLarge)
+                Text(TwoFactorText.title(o), style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(2.dp))
                 Text(
                     when {
@@ -196,27 +202,35 @@ private fun MessageBanner(message: TwoFactorMessage) {
 private fun Actions(o: TwoFactorOverview, busy: Boolean, onBegin: (TwoFactorAction) -> Unit) {
     if (!o.enabled && !o.available) return
     if (!o.enabled) {
+        // A server that does both offers both; one that does one, that one.
+        val both = o.canEmail && o.canText
         SettingsGroup("Change") {
-            SettingsRow(
-                icon = Icons.Default.Sms,
-                title = "Turn on",
-                supporting = "We text a code to your phone to check the number",
-                enabled = !busy,
-                onClick = { onBegin(TwoFactorAction.TURN_ON) },
-                trailing = { Chevron() },
-            )
+            if (o.canEmail) {
+                SettingsRow(
+                    icon = Icons.Default.Email,
+                    title = if (both) "Turn on with email" else "Turn on",
+                    supporting = "We email a code to your address to check it",
+                    enabled = !busy,
+                    onClick = { onBegin(TwoFactorAction.TURN_ON_EMAIL) },
+                    trailing = { Chevron() },
+                )
+            }
+            if (both) SettingsDivider()
+            if (o.canText) {
+                SettingsRow(
+                    icon = Icons.Default.Sms,
+                    title = if (both) "Turn on with text messages" else "Turn on",
+                    supporting = "We text a code to your phone to check the number",
+                    enabled = !busy,
+                    onClick = { onBegin(TwoFactorAction.TURN_ON_TEXT) },
+                    trailing = { Chevron() },
+                )
+            }
         }
         return
     }
     SettingsGroup("Change") {
-        SettingsRow(
-            icon = Icons.Default.PhoneAndroid,
-            title = "Change number",
-            supporting = if (o.smsAvailable) "Codes go to a different phone" else "Needs text messages, which this server cannot send now",
-            enabled = !busy && o.smsAvailable,
-            onClick = { onBegin(TwoFactorAction.CHANGE_PHONE) },
-            trailing = { Chevron() },
-        )
+        DestinationRows(o, busy, onBegin)
         SettingsDivider()
         SettingsRow(
             icon = Icons.Default.Key,
@@ -228,7 +242,7 @@ private fun Actions(o: TwoFactorOverview, busy: Boolean, onBegin: (TwoFactorActi
         )
         SettingsDivider()
         SettingsRow(
-            icon = Icons.Default.SmsFailed,
+            icon = Icons.Default.LockOpen,
             title = "Turn off",
             supporting = "Signing in takes your password only",
             tone = RowTone.DANGER,
@@ -238,30 +252,95 @@ private fun Actions(o: TwoFactorOverview, busy: Boolean, onBegin: (TwoFactorActi
     }
 }
 
-/** The password, and for a number the number. */
+/**
+ * Where codes go: another address or number on the way they come now, the
+ * other way where the server has one, and -- for an account on with nowhere
+ * to send them -- a first address or number.
+ */
+@Composable
+private fun DestinationRows(o: TwoFactorOverview, busy: Boolean, onBegin: (TwoFactorAction) -> Unit) {
+    val email = @Composable { title: String, enabled: Boolean ->
+        SettingsRow(
+            icon = Icons.Default.AlternateEmail,
+            title = title,
+            supporting = if (o.canEmail) "Codes go to an email address you confirm" else "Needs email, which this server cannot send now",
+            enabled = !busy && enabled,
+            onClick = { onBegin(TwoFactorAction.CHANGE_EMAIL) },
+            trailing = { Chevron() },
+        )
+    }
+    val phone = @Composable { title: String, enabled: Boolean ->
+        SettingsRow(
+            icon = Icons.Default.PhoneAndroid,
+            title = title,
+            supporting = if (o.canText) "Codes go to a phone number you confirm" else "Needs text messages, which this server cannot send now",
+            enabled = !busy && enabled,
+            onClick = { onBegin(TwoFactorAction.CHANGE_PHONE) },
+            trailing = { Chevron() },
+        )
+    }
+    when (o.codeChannel) {
+        CodeChannel.EMAIL -> {
+            email("Change email address", o.canEmail)
+            if (o.canText) { SettingsDivider(); phone("Use text messages instead", true) }
+        }
+        CodeChannel.SMS -> {
+            phone("Change number", o.canText)
+            if (o.canEmail) { SettingsDivider(); email("Use email instead", true) }
+        }
+        null -> {
+            if (o.speaksEmail) email("Add email address", o.canEmail)
+            if (o.speaksEmail && o.speaksSms) SettingsDivider()
+            if (o.speaksSms) phone("Add phone number", o.canText)
+        }
+    }
+}
+
+/** The password, and for a new address or number that. */
 @Composable
 private fun StartForm(step: TwoFactorStep.Start, ui: TwoFactorUi, model: TwoFactorModel) {
-    var phone by remember(step) { mutableStateOf("") }
+    var destination by remember(step) { mutableStateOf("") }
     var password by remember(step) { mutableStateOf("") }
-    val wantsPhone = step.action.wire == "phone"
+    val wants = step.action.destination
     val first = remember { FocusRequester() }
     LaunchedEffect(step) { runCatching { first.requestFocus() } }
 
     StepCard {
         Text(TwoFactorText.startIntro(step.action, ui.overview), style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(14.dp))
-        if (wantsPhone) {
-            OutlinedTextField(
-                value = phone,
-                onValueChange = { phone = it.take(40) },
-                label = { Text("Mobile number, with country code") },
-                placeholder = { Text("+31 6 12345678") },
-                singleLine = true,
-                enabled = !ui.busy,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth().focusRequester(first),
-            )
-            Spacer(Modifier.height(10.dp))
+        when (wants) {
+            CodeChannel.EMAIL -> {
+                OutlinedTextField(
+                    value = destination,
+                    onValueChange = { destination = it.take(254) },
+                    label = { Text("Email address") },
+                    placeholder = { Text("name@example.com") },
+                    singleLine = true,
+                    enabled = !ui.busy,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Email,
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Next,
+                    ),
+                    modifier = Modifier.fillMaxWidth().focusRequester(first),
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+            CodeChannel.SMS -> {
+                OutlinedTextField(
+                    value = destination,
+                    onValueChange = { destination = it.take(40) },
+                    label = { Text("Mobile number, with country code") },
+                    placeholder = { Text("+31 6 12345678") },
+                    singleLine = true,
+                    enabled = !ui.busy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth().focusRequester(first),
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+            null -> Unit
         }
         OutlinedTextField(
             value = password,
@@ -271,8 +350,8 @@ private fun StartForm(step: TwoFactorStep.Start, ui: TwoFactorUi, model: TwoFact
             enabled = !ui.busy,
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { model.submitStart(password, phone) }),
-            modifier = Modifier.fillMaxWidth().then(if (wantsPhone) Modifier else Modifier.focusRequester(first)),
+            keyboardActions = KeyboardActions(onSend = { model.submitStart(password, destination) }),
+            modifier = Modifier.fillMaxWidth().then(if (wants != null) Modifier else Modifier.focusRequester(first)),
         )
         Spacer(Modifier.height(16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -280,7 +359,7 @@ private fun StartForm(step: TwoFactorStep.Start, ui: TwoFactorUi, model: TwoFact
                 Text("Cancel")
             }
             Button(
-                onClick = { model.submitStart(password, phone) },
+                onClick = { model.submitStart(password, destination) },
                 enabled = !ui.busy,
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp),
             ) {
@@ -288,20 +367,20 @@ private fun StartForm(step: TwoFactorStep.Start, ui: TwoFactorUi, model: TwoFact
                 else Text("Send code")
             }
         }
-        // Phone gone: the current phone is answered with a recovery code, and
-        // nothing is texted to it. Not for turning it on -- there is no
-        // current phone yet.
+        // Mailbox or phone out of reach: the current one is answered with a
+        // recovery code, and nothing is sent to it. Not for turning it on --
+        // there is no current one yet.
         if (ui.overview?.enabled == true) {
             TextButton(
-                onClick = { model.submitStart(password, phone, useRecoveryCode = true) },
+                onClick = { model.submitStart(password, destination, useRecoveryCode = true) },
                 enabled = !ui.busy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-            ) { Text("No access to your phone? Use a recovery code") }
+            ) { Text(TwoFactorText.recoveryLink(ui.overview)) }
         }
     }
 }
 
-/** The texted code -- or, for the current phone, a recovery code. */
+/** The code that was sent -- or, for the current address or phone, a recovery code. */
 @Composable
 private fun CodeStepForm(step: TwoFactorStep.Code, busy: Boolean, model: TwoFactorModel) {
     var code by remember(step.stage.stage, step.recovery) { mutableStateOf("") }
@@ -329,7 +408,7 @@ private fun CodeStepForm(step: TwoFactorStep.Code, busy: Boolean, model: TwoFact
                 code = cleaned
                 if (!wasComplete && CodeInput.complete(cleaned, step.recovery, length)) model.confirm(cleaned)
             },
-            label = { Text(if (step.recovery) "Recovery code" else "Code from the text message") },
+            label = { Text(step.codeLabel) },
             singleLine = true,
             enabled = !busy,
             textStyle = if (step.recovery) LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
@@ -372,21 +451,18 @@ private fun CodeStepForm(step: TwoFactorStep.Code, busy: Boolean, model: TwoFact
                 onClick = model::switchMethod,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-            ) { Text(if (step.recovery) "Use a texted code instead" else "Use a recovery code instead") }
+            ) { Text(if (step.recovery) "Use ${step.codeKind} instead" else "Use a recovery code instead") }
         }
     }
 }
 
 /** Shown once, so the screen says so, and offers ways to keep them. */
 @Composable
-private fun RecoveryCodes(codes: List<String>, onCopy: () -> Unit, onShare: () -> Unit, onDone: () -> Unit) {
+private fun RecoveryCodes(codes: List<String>, help: String, onCopy: () -> Unit, onShare: () -> Unit, onDone: () -> Unit) {
     StepCard {
         Text("Save your recovery codes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
-        Text(
-            "If you lose your phone, each one signs you in once in place of a texted code. They are not shown again.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        Text(help, style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(14.dp))
         Surface(
             shape = RoundedCornerShape(14.dp),

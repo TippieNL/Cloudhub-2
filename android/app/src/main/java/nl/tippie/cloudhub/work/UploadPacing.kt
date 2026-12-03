@@ -20,8 +20,11 @@ import java.util.concurrent.atomic.AtomicInteger
 object ForegroundMedia {
     private val open = AtomicInteger(0)
 
+    /** Whether the app is on screen at all; see [shown]. */
+    @Volatile private var onScreen = true
+
     /** True while at least one player or viewer is on screen. */
-    val inUse: Boolean get() = open.get() > 0
+    val inUse: Boolean get() = onScreen && open.get() > 0
 
     fun enter() { open.incrementAndGet() }
 
@@ -29,7 +32,13 @@ object ForegroundMedia {
     fun leave() { open.updateAndGet { if (it > 0) it - 1 else 0 } }
 
     /** Between tests, which share the process. */
-    fun reset() { open.set(0) }
+    /**
+     * The app went behind the home screen, or came back. A photo or a film
+     * left open there is not being looked at, and uploads need not wait on it.
+     */
+    fun shown(visible: Boolean) { onScreen = visible }
+
+    fun reset() { open.set(0); onScreen = true }
 }
 
 /**

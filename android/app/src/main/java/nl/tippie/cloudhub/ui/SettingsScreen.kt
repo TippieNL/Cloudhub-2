@@ -9,6 +9,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudQueue
@@ -23,7 +24,6 @@ import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PieChart
 import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.*
@@ -57,9 +57,8 @@ fun SettingsScreen(
     settings: Settings,
     user: User?,
     appVersion: String,
-    queuedUploads: Int,
-    cacheBytes: Long,
-    videoCacheBytes: Long,
+    /** What the app is keeping on this phone: measured off the main thread, null until it has been. */
+    usage: DeviceUsage?,
     theme: ThemeChoice,
     onTheme: (ThemeChoice) -> Unit,
     /** Grid or list: the files screen's own, so changing it here changes it there. */
@@ -85,8 +84,10 @@ fun SettingsScreen(
     var remembered by remember { mutableStateOf(settings.rememberedUsername) }
     var positions by remember { mutableStateOf(settings.rememberedPositionCount()) }
     var changingPassword by remember { mutableStateOf(false) }
-    var video by remember { mutableStateOf(videoCacheBytes) }
-    var thumbnails by remember { mutableStateOf(cacheBytes) }
+    // Taken from each measurement as it arrives; set to nothing by a clear.
+    var video by remember(usage) { mutableStateOf(usage?.videoCacheBytes) }
+    var thumbnails by remember(usage) { mutableStateOf(usage?.cacheBytes) }
+    val queuedUploads = usage?.queuedUploads
     /* Anything that throws something away asks first, and says what. */
     var confirming by remember { mutableStateOf<Confirmation?>(null) }
 
@@ -131,9 +132,9 @@ fun SettingsScreen(
                 // Open to every role for the same reason: securing your own
                 // account is not a write to anyone's files.
                 SettingsRow(
-                    icon = Icons.Default.Sms,
+                    icon = Icons.Default.VerifiedUser,
                     title = "Two-step verification",
-                    supporting = "A code by text message when you sign in",
+                    supporting = "A code by email or text message when you sign in",
                     onClick = onOpenTwoFactor,
                     trailing = { Chevron() },
                 )
@@ -274,8 +275,8 @@ fun SettingsScreen(
                         thumbnails = 0
                         scope.launch { snackbar.showSnackbar("Thumbnail cache cleared") }
                     },
-                    supporting = if (thumbnails == 0L) "Nothing cached" else "Tap to clear",
-                    trailing = { SettingsValue(if (thumbnails == 0L) "Empty" else humanBytes(thumbnails)) },
+                    supporting = cacheHint(thumbnails),
+                    trailing = { SettingsValue(sizeLabel(thumbnails)) },
                 )
                 SettingsDivider()
                 // Video kept so that skipping back, or watching something
@@ -290,8 +291,8 @@ fun SettingsScreen(
                         video = 0
                         scope.launch { snackbar.showSnackbar("Video cache cleared") }
                     },
-                    supporting = if (video == 0L) "Nothing cached" else "Tap to clear",
-                    trailing = { SettingsValue(if (video == 0L) "Empty" else humanBytes(video)) },
+                    supporting = cacheHint(video),
+                    trailing = { SettingsValue(sizeLabel(video)) },
                 )
                 SettingsDivider()
                 // Worth surfacing: an upload runs under WorkManager and
@@ -303,7 +304,11 @@ fun SettingsScreen(
                     supporting = "Uploads continue with the app closed",
                     trailing = {
                         SettingsValue(
-                            if (queuedUploads == 0) "None" else "$queuedUploads file${plural(queuedUploads)}"
+                            when (queuedUploads) {
+                                null -> "…"
+                                0 -> "None"
+                                else -> "$queuedUploads file${plural(queuedUploads)}"
+                            }
                         )
                     },
                 )
@@ -462,6 +467,22 @@ internal fun passwordProblem(current: String, replacement: String, confirm: Stri
 internal const val MIN_PASSWORD = 12
 
 /** What a destructive row asks before doing it. */
+/** What the app keeps on this phone, for Settings to show and offer to empty. */
+data class DeviceUsage(val queuedUploads: Int, val cacheBytes: Long, val videoCacheBytes: Long)
+
+/** A cache's size, or "…" while it is still being measured. */
+private fun sizeLabel(bytes: Long?): String = when (bytes) {
+    null -> "…"
+    0L -> "Empty"
+    else -> humanBytes(bytes)
+}
+
+private fun cacheHint(bytes: Long?): String = when (bytes) {
+    null -> "Measuring…"
+    0L -> "Nothing cached"
+    else -> "Tap to clear"
+}
+
 private data class Confirmation(
     val title: String,
     val message: String,

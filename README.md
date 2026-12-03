@@ -85,7 +85,8 @@ Every photo in the store has a thumbnail of its own: a WebP no larger than
 512 px on its longer side, made once by the server with GD and kept. Galleries
 — the web grid, the Android grid, the duplicate finder, the photo viewer's
 placeholder — only ever load thumbnails; the original is fetched only when a
-photo is opened.
+photo is opened, or by the Android app for a photo the server will not make a
+thumbnail of (see **Photos the server cannot thumbnail**).
 
 ### Where they live
 
@@ -128,11 +129,44 @@ is made again the next time it is shown. Two details keep that true:
 A file that cannot be decoded — not really an image, damaged, or declaring
 more than 50 megapixels — gets a `.failed` marker beside where its thumbnail
 would be, stamped with the same time, and is answered `415` or `422` without
-being decoded again until the file changes. It still lists with its icon, and
-still opens and downloads. (The 50-megapixel cap is measured from the header:
+being decoded again until the file changes. It still lists, and still opens
+and downloads. (The 50-megapixel cap is measured from the header:
 GD holds a decoded image at up to four bytes a pixel whatever the file's size,
 so a 285 KB PNG declaring 10000x10000 pixels took one request to 704 MB, and
 `memory_limit` does not see the system libgd's allocations.)
+
+### Photos the server cannot thumbnail
+
+Some photos the server cannot make a thumbnail of. Those over the 50-megapixel
+cap are refused: a phone's 50 MP mode can come out a hair over it (8160x6144),
+and 108 and 200 MP modes and panoramas are well over. So are formats its GD
+cannot read, which means AVIF on most Debian and Ubuntu builds, and files whose
+content is not what their name says, such as an iPhone HEIC saved as `.jpg`.
+The phone decodes all of these without trouble, so the viewer showed the photo
+while its tile in the grid showed a file icon for good.
+
+Since Android 5.4.1, such a tile draws the photo itself, decoded straight down
+to 512 px. It asks for the same URL as the viewer, through the same cache, so
+opening the photo in the next few minutes reads it from that cache rather than
+fetching it again.
+The picture is then offered back to the server, which keeps it as that photo's
+thumbnail, so the next phone and the web grid get an ordinary thumbnail. Only
+the first picture offered is kept, until the photo changes. Only photos the
+server cannot thumbnail itself take one: a client never replaces a thumbnail
+the server can make. The server says it accepts these with
+`"clientPhotoThumbnails": true` in `/api/files/config`, and the app offers
+nothing to a server that does not. Against an older server the tile is still
+drawn, but the photo is fetched again in each session that shows it, once the
+5-minute cache on previews runs out, so updating the server is what makes this
+a one-time cost.
+
+A thumbnail that failed for a reason that may pass, such as a timeout or a busy
+or restarting server (`408`, `429`, `502`–`504`), is asked for again twice,
+after 1.5 and 4 seconds. It used to stay an icon until the folder was opened
+again. That never leads to fetching the photo: several megabytes in place of a
+30 KB thumbnail would only make a poor connection worse. Nor does a `400` (a
+type the server makes no thumbnails of, such as SVG, which the app cannot draw
+either), `401`, `403` or `404`.
 
 Where a thumbnail is made but cannot be kept — no room, nowhere to write, or
 storage that will not set a file's time, which some Android storage refuses —
@@ -712,6 +746,28 @@ it.
 CloudHub is a PHP server, so the app is a **client**: it asks for your server's
 address on first launch and remembers it. One APK works for any deployment.
 
+### The server address
+
+Type it as you would in a browser: `files.example.com`, `192.168.1.10:8080`,
+or with `https://` or `http://` in front. An address typed without a scheme is
+tried over https first. If https finds nothing there that speaks it, and the
+address is on a private network, it is tried again over plain http. That means
+a home server on the LAN or reached over a VPN or Tailscale: `10.x`, `172.16–31.x`,
+`192.168.x`, Tailscale's `100.64–127.x`, IPv6 ULA, `localhost`, a name with no
+dot, and `.local`, `.lan`, `.home.arpa`, `.internal` and `.ts.net` names. Over
+Tailscale the connection is encrypted by the tunnel anyway.
+
+A public address is never tried over http unless you type `http://` yourself,
+since your password would then cross the internet unencrypted. Instead the
+error says to type `http://` in front, and what that costs. Nor does a
+certificate question or a timeout ever lead to http. Before 5.4.1 a bare
+`100.101.102.103:8080` for a plain-http server failed with "Unable to parse TLS
+packet header". Other failures are now in words too: no server by that name,
+no answer in time, nothing on that port, a certificate made out to another
+name. Something that answers but is not a CloudHub, such as another web
+server's page or another program's JSON, is no longer taken for one: a CloudHub
+answers with its CSRF token, or refuses in its own error format.
+
 ### Why native rather than a WebView
 
 The first Android build wrapped the web app in a WebView. That works, but a
@@ -765,11 +821,53 @@ arrive without a stagger, and nothing drifts. Placeholders are hidden from
 screen readers — TalkBack hears "Loading this folder" once instead of a dozen
 empty cards read as content.
 
+**What that used to cost.** Every thumbnail ran a shimmer clock of its own and
+read it while composing, so each one was rebuilt every frame — and went on
+being rebuilt after its picture had arrived, for as long as it stayed on
+screen. Since 5.4 one clock serves the whole screen. It runs only while
+something is actually loading, and it is read while drawing, so the sweep
+repaints without rebuilding a card. The opening stagger is read the same way,
+where it used to rebuild the whole list on every frame of it. Cards are now
+keyed by path: the re-flow promised above needs that, and without it filtering
+changed what each position showed rather than moving anything. A path the
+server lists twice is shown once, since a key used twice would crash the grid.
+A folder is sorted once, not again for every selection, snackbar and keystroke
+in the filter box.
+
 **An empty folder and a failed one are no longer the same screen.** A listing
 that fails now says so and offers **Retry**; it used to flash the error through
 a snackbar that cleared itself and then report "This folder is empty" about
 files it had never managed to ask for. "Nothing matched" is likewise its own
 state, distinct from a folder that really has nothing in it.
+
+**The folder you opened last is the one you see.** Opening a folder while
+another was still loading let the two answers race, and whichever came back
+last was shown, so a slow folder could replace the one you had already moved
+on to. A folder that failed also left the previous folder's path behind, so
+**Retry** and **Refresh** asked for the folder *before* the one that failed.
+Each load now replaces the one in flight. The failed folder is the one named,
+and Retry and Refresh ask for it.
+
+**A delete from the browser asks first.** The photo viewer always did. A file's
+menu and the selection bar sent a folder, and everything in it, to the trash
+on one tap. Both now say what is going ("Delete Holiday?", "Delete 12
+items?"). **Empty** in the trash is the one delete that cannot be undone, and
+it now asks as well.
+
+**Every photo gets a picture.** A photo the server will not make a thumbnail
+of — over its 50-megapixel cap, or in a format its GD cannot read — showed a
+file icon in the grid while the viewer opened it fine. Since 5.4.1 its tile is
+drawn from the photo itself, and a thumbnail that failed for a reason that may
+pass is asked for again before the icon is drawn. See **Photos the server
+cannot thumbnail** under Thumbnails.
+
+**A PDF opens.** A file with no viewer in the app (a PDF, a text file, a
+document) is handed to an app on the phone that has one. Before 5.4 that app was
+handed the file's address on the server, which nothing but this app can open:
+every request needs this app's session, and a server with its own certificate
+is trusted by this app alone. So a PDF opened a browser at a sign-in error. Now
+the file is fetched first, with "Opening…" while it comes, and offered
+read-only through the app's `FileProvider`, the same way a shared photo is.
 
 The file menu also shows **Properties** — type, size, when it changed and where
 it lives, all from the listing the app already has.
@@ -826,32 +924,52 @@ verification turned on from another device — returns to this screen with
 
 ### Two-step verification
 
-For an account with SMS two-step verification (see **Two-step verification
-(SMS)**) a right password turns the card into the code step: the code is texted
-as it opens, the number pad comes up, and the sixth digit checks it — **Verify**
-is there for anyone who expects a button. **Send a new code** counts down the
+The app signs in to an account with two-step verification whichever way its
+server sends codes: by **email** (the email-only server, Cloudhub-web), by
+**text message** (this server, see **Two-step verification (SMS)**), or either,
+per account, on a server that does both. Since 5.3 it reads all three kinds of
+answer into one picture (`net/Models.kt`), so every screen names the right
+thing: the masked address (`k•••@example.com`) or the number's last digits,
+"the code from the email" or "from the text message". Up to 5.2 the app spoke
+only of texts, and against an email server it said "texted code" and could not
+turn email codes on from Settings.
+
+A right password turns the card into the code step: the code is sent as it
+opens, the number pad comes up, and the sixth digit checks it — **Verify** is
+there for anyone who expects a button. **Send a new code** counts down the
 server's wait; **Use a recovery code instead** takes one of the saved codes;
 Back, or **Back to sign in**, returns to the password and makes the code that
 was sent stop working. A wrong code shakes the card, empties the field and says
 how many tries are left; a sign-in that waited too long (15 minutes) goes back
-to the password. If the app is closed while the code is fetched from the
-messages app, it reopens on the code step, with the code already sent still
-good. Nothing is signed in until the server has checked the code.
+to the password. If the app is closed while the code is being fetched from
+the mail or messages app, it reopens on the code step, with the code already
+sent still good. When the server cannot send a code — no mail server, or an
+account turned on for texts on a server that now only emails — the step asks
+for a recovery code and says why. Nothing is signed in until the server has
+checked the code.
 
-**Settings** → **Two-step verification** shows whether it is on, and turns it
-on, changes the number, makes new recovery codes and turns it off — each with
-the current password and a texted code, the same as the web app's **Security**
-panel. New recovery codes are shown once, numbered, with **Copy** (marked
-sensitive, so Android 13 and later keep them out of clipboard previews) and
-**Share** (to a password manager or a note); leaving without saving them asks
-first. **No access to your phone?** answers the current phone with a recovery
-code.
+**Settings** → **Two-step verification** shows whether it is on and how codes
+come, and offers what the server can do: **Turn on** (by email, by text, or
+both to choose from), **Change email address** or **Change number**, **Use
+email instead** or **Use text messages instead** on a server that does both,
+**Add email address** for an account on with nowhere to send codes, **New
+recovery codes** and **Turn off** — each with the current password and a code,
+the same as the web app's **Security** panel. New recovery codes are shown
+once, numbered, with **Copy** (marked sensitive, so Android 13 and later keep
+them out of clipboard previews) and **Share** (to a password manager or a
+note); leaving without saving them asks first. **No access to your email?**
+(or phone) answers the current address with a recovery code.
 
-The app does not read the text message itself. Where the phone offers it, the
-keyboard's suggestion of the newest code or the messages app's **Copy code**
-fills the field; otherwise it is typed. Reading the message directly would need
-Google Play services (the SMS Retriever API), which a self-hosted app should
-not depend on.
+The app reads neither the email nor the text message. The keyboard's or the
+mail app's suggestion of the newest code fills the field where the phone
+offers it; otherwise it is typed. Reading messages directly would need
+permissions, or Google Play services (the SMS Retriever API), that a
+self-hosted app should not depend on.
+
+`TwoFactorEmailIntegrationTest` proves the email calls against a running email
+server: point Cloudhub-web at its stand-in SMTP server
+(`tests/http/smtp_sink.php`) and set `CLOUDHUB_TEST_EMAIL_2FA_URL` and
+`CLOUDHUB_TEST_MAIL_SINK` (the sink's `received.jsonl`); without them it skips.
 
 ### Settings and Storage
 
@@ -940,6 +1058,16 @@ draws from. It used to build a new image loader to clear, which emptied that
 loader's own memory cache — empty by definition — and left every thumbnail on
 screen in memory.
 
+Since 5.4 the cache sizes and the upload count are measured off the main
+thread, and show "…" for the moment that takes. Settings used to walk both
+cache folders while drawing itself, and walk them again on every redraw. That
+meant every tick of the thumbnail scan above, so a cache of thousands of files
+stalled the screen it was on. Clearing a cache moved off the main thread too.
+
+Signing out forgets the session the app holds in memory, not only the saved
+copy. Before 5.4 the old session went on being sent until the app was closed,
+and was written back to disk with the next cookie the server set.
+
 ### The photo viewer
 
 The photo has the whole screen — behind the status and navigation bars as well
@@ -1027,11 +1155,18 @@ press.
 The screen stays awake while a video is playing and stops doing so the moment
 you leave, and the player ducks and pauses for calls and other apps.
 
+Putting the app away (Home, or switching to another app) pauses a video and
+writes down exactly where it got to, besides the save every five seconds while
+it plays. Before 5.4 it played on, sound and network included, from a phone in
+a pocket. Audio plays on: that is listening, and needs no screen.
+
 Reopen a video you did not finish and it offers to carry on where you stopped,
 with **Start over** in the snackbar if you would rather not. Positions inside
 the first or last few seconds are not offered — resuming a film ten seconds
 from the end is worse than starting it — a finished video is forgotten, and the
-remembered set is capped so preferences cannot grow without limit.
+remembered set is capped so preferences cannot grow without limit. When the
+cap is reached, the video that goes is the one watched longest ago. Before 5.4
+it was the one *first* watched, even if you had been watching it last night.
 
 ### Going back
 
@@ -1224,6 +1359,16 @@ Everything joins the same upload queue. Because the bytes are copied on enqueue
 free while it is staged, so the space is checked before the copy starts and a
 full phone is told plainly rather than failing part-way through.
 
+A photo or clip taken from the app is the exception. The camera wrote it into
+the app's own storage already, so since 5.4 it is moved into the queue rather
+than copied: it needs no room twice over, and it is gone once it has uploaded.
+Before, the upload deleted only its copy, so every capture ever taken from the
+app stayed behind in the cache.
+
+Files shared to the app are queued once. Before 5.4, reopening the app from
+Recents queued the same files again, as did Android rebuilding the app after
+reclaiming its memory. Both replay the share that started it.
+
 ### Watching an upload
 
 Queueing files used to end in a toast — "3 files queued" — and then silence
@@ -1252,12 +1397,19 @@ service type on top, to buy expedited scheduling this app does not need. If you
 refuse the notification permission you lose the notification and nothing else —
 the in-app bar and the uploads themselves are unaffected.
 
+Since 5.4, progress is reported a few times a second at most, and always at a
+file's last chunk. On a fast network a chunk lands every few dozen
+milliseconds. Each report was a database write, a notification (which Android
+drops past a few a second anyway) and a re-read of the queue, and the bar did
+that re-read on the main thread. It now reads off the main thread.
+
 **A refused upload no longer vanishes.** When the server rejects a file for
 good — over quota, too large, not allowed — retrying cannot help, so the item
 was dropped and its staged bytes deleted. Silently: you saw "1 file queued", the
 file never arrived, and there was no error anywhere to explain it. Refusals are
 now kept with the server's own wording, listed under the queue, and dismissed
-when you have read them.
+when you have read them. Until 5.4, **Dismiss** cleared them from the queue but
+left the banner up until the next upload moved.
 
 ### An upload no longer takes the whole line
 
@@ -1287,6 +1439,10 @@ round trips and nothing else. The decision is taken again for every chunk, so
 opening a video part-way through an upload is noticed, and the idle chunk is
 2 MB rather than the server's 8 so that it is noticed within seconds rather
 than within a minute.
+
+"On screen" means on screen. Before 5.4, a viewer left open when the app went
+into the background still counted as watching, so an upload carried on at the
+slow pace with nobody looking until the app was opened again.
 
 On the server, a chunk upload no longer holds the **session lock**. PHP's files
 session handler holds an exclusive lock on the session file for the whole
@@ -1506,9 +1662,13 @@ with no emulator:
 Those tests sign in and exercise the chunked upload — including interrupting
 one and resuming it from the server's offset — plus download, rename, move,
 copy, search, trash and restore, share create and revoke, a photo's thumbnail
-(a 512 px WebP, served cacheable for good, the photo untouched), and the
-thumbnail scan run to done twice, the second time making nothing. Without
-`CLOUDHUB_TEST_URL` they skip, so an ordinary build stays green.
+(a 512 px WebP, served cacheable for good, the photo untouched), a photo over
+the server's cap taking the picture the app drew (and a photo the server can
+thumbnail refusing one), and the thumbnail scan run to done twice, the second
+time making nothing. Without `CLOUDHUB_TEST_URL` they skip, so an ordinary build
+stays green. The setup screen's search for a server runs without one, against
+a plain-http server on a local socket: found from its bare address, and a
+plain-http server that is not a CloudHub not taken for one.
 
 Two-step verification has live tests of its own, against a server that writes
 its text messages to the development outbox rather than sending them:
@@ -1549,6 +1709,30 @@ signed with a different key is refused as an update ("App not installed"); it
 installs only after the old app is uninstalled, which clears what the app keeps
 on the phone — the server address, the remembered username, saved video
 positions, queued uploads — and nothing on the server.
+
+Which key signed what, by certificate SHA-256 (`apksigner verify --print-certs`):
+
+| APKs | Certificate |
+|---|---|
+| 4.5 – 5.2 | `a08484d6…96511130` |
+| 4.8 of PR #9 (two-step codes by email, built from 4.7) | `ac0ba564…bc7c7ca6` |
+| 5.3 | `36844370…0e34c905` |
+| 5.4, 5.4.1 | `f5236cfd…5d3d3e6a` |
+
+No earlier key was available where 5.3 was built, nor where 5.4 was, so each
+installs only after the app on the phone is uninstalled. 5.4.1 is signed with
+5.4's key, so it installs over 5.4 as an update and keeps what the app holds on
+the phone. Keep that `keystore.jks` and `keystore.properties`, and put them back
+in `android/` before building the next version, so that it installs as an
+update too.
+
+An APK already built can be moved onto a key you kept instead. Signing it again
+replaces the signature it has:
+
+    apksigner sign --ks keystore.jks --ks-key-alias cloudhub \
+        --out CloudHub-5.4-update.apk CloudHub-5.4.apk
+
+With 5.3's keystore, that gives a 5.4 that installs over 5.3 as an update.
 
 ## Working offline
 

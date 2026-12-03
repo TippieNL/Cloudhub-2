@@ -579,6 +579,8 @@ fun TrashScreen(api: CloudHubApi, canWrite: Boolean, onBack: () -> Unit) {
     var listing by remember { mutableStateOf<nl.tippie.cloudhub.net.TrashListing?>(null) }
     var busy by remember { mutableStateOf(true) }
     var note by remember { mutableStateOf<String?>(null) }
+    // Emptying is the one delete nothing can undo, and it was a single tap.
+    var confirmingEmpty by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -601,14 +603,7 @@ fun TrashScreen(api: CloudHubApi, canWrite: Boolean, onBack: () -> Unit) {
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 actions = {
                     if (canWrite && (listing?.entries?.isNotEmpty() == true)) {
-                        TextButton(onClick = {
-                            scope.launch {
-                                runCatching { api.emptyTrash() }
-                                    .onSuccess { note = it.message }
-                                    .onFailure { note = it.message }
-                                reload()
-                            }
-                        }) { Text("Empty") }
+                        TextButton(onClick = { confirmingEmpty = true }) { Text("Empty") }
                     }
                 },
             )
@@ -665,5 +660,31 @@ fun TrashScreen(api: CloudHubApi, canWrite: Boolean, onBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (confirmingEmpty) {
+        val count = listing?.entries?.size ?: 0
+        AlertDialog(
+            onDismissRequest = { confirmingEmpty = false },
+            title = { Text("Empty the trash?") },
+            text = {
+                Text(
+                    (if (count == 1) "The item in the trash" else "All $count items in the trash") +
+                        " will be deleted for good. This cannot be undone."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmingEmpty = false
+                    scope.launch {
+                        runCatching { api.emptyTrash() }
+                            .onSuccess { note = it.message }
+                            .onFailure { note = it.message }
+                        reload()
+                    }
+                }) { Text("Empty", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmingEmpty = false }) { Text("Cancel") } },
+        )
     }
 }

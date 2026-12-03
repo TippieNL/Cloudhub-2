@@ -51,9 +51,9 @@ data class AuthStatus(
     val user: User? = null,
     val csrfToken: String = "",
     /**
-     * Set while this session's password was right and its texted code is
-     * still awaited -- after the app was closed on the code step, say -- so
-     * it can carry on there rather than ask for the password again.
+     * Set while this session's password was right and its code is still
+     * awaited -- after the app was closed on the code step, say -- so it can
+     * carry on there rather than ask for the password again.
      */
     val twoFactor: SecondStep? = null,
 )
@@ -65,7 +65,7 @@ data class LoginResult(
     val csrfToken: String = "",
     /**
      * Set, with success false, when the password was right but the account
-     * uses SMS two-step verification: the session is not signed in until the
+     * uses two-step verification: the session is not signed in until the
      * code is checked (CloudHubApi.verifySignIn).
      */
     val twoFactor: SecondStep? = null,
@@ -73,81 +73,175 @@ data class LoginResult(
     val recoveryCodesLeft: Int? = null,
 )
 
+/*
+ * Two-step verification, as three kinds of CloudHub server describe it.
+ *
+ *   - Codes by email only (Cloudhub-web): emailHint, a masked address such
+ *     as "k•••@example.com", and emailAvailable. Changes say "email".
+ *   - Codes by text message (Cloudhub-2): phoneEnding, a number's last two
+ *     digits, and smsAvailable. Changes say "phone".
+ *   - Either, chosen per account: channel ("email" or "sms") and a shown
+ *     destination, keeping the text-message fields for older apps --
+ *     smsAvailable there means "a code can be sent", whichever way.
+ *
+ * Each model below reads all three into one picture -- [CodeChannel], where
+ * the code goes as it may be shown, and whether one can be sent -- so the
+ * screens never ask which server they are talking to. The fields of each
+ * kind are nullable, because "this server does not say" and "false" mean
+ * different things.
+ */
+
+/** How codes reach an account. */
+enum class CodeChannel { EMAIL, SMS }
+
+private fun channelOf(channel: String?, emailHint: String?, phoneEnding: String?, method: String? = null): CodeChannel? = when {
+    channel == "email" -> CodeChannel.EMAIL
+    channel == "sms" -> CodeChannel.SMS
+    emailHint != null -> CodeChannel.EMAIL
+    phoneEnding != null -> CodeChannel.SMS
+    method == "email" -> CodeChannel.EMAIL
+    method == "sms" -> CodeChannel.SMS
+    else -> null
+}
+
+/** As it may be shown: "k•••@example.com", or "••78" for a number. */
+private fun shownDestination(destination: String?, emailHint: String?, phoneEnding: String?): String? =
+    destination ?: emailHint ?: phoneEnding?.let { "••$it" }
+
 /**
  * What the second step of signing in needs, as TwoFactor::signInInfo() on the
- * server describes it. Nothing has been texted yet unless [codeSent] says so:
+ * server describes it. Nothing has been sent yet unless [codeSent] says so:
  * the code is sent when the app asks for it.
  */
 @Serializable
 data class SecondStep(
     val method: String = "sms",
+    /** "email" or "sms", from servers that do both. */
+    val channel: String? = null,
+    /** Where the code goes, as shown, from servers that do both. */
+    val destination: String? = null,
     /** The last two digits of the number the code goes to, e.g. "78". */
     val phoneEnding: String? = null,
+    /** The address the code goes to, masked: "k•••@example.com". Null with no address yet. */
+    val emailHint: String? = null,
     val codeLength: Int = 6,
-    /** False when the server cannot text this account: a recovery code is the only way in. */
-    val smsAvailable: Boolean = true,
+    /** Text-message servers: whether a code can be sent at all. */
+    val smsAvailable: Boolean? = null,
+    /** Email servers: whether a code can be emailed to this account. */
+    val emailAvailable: Boolean? = null,
     val codeSent: Boolean = false,
     /** Seconds before another code may be asked for. */
     val resendIn: Int = 0,
     /** Seconds the code that was sent keeps working, when one was. */
     val expiresIn: Int? = null,
-)
+) {
+    val codeChannel: CodeChannel get() = channelOf(channel, emailHint, phoneEnding, method) ?: CodeChannel.SMS
 
-/** A code was texted: where to, for how long it works, and when another may be asked for. */
+    val shownTo: String? get() = shownDestination(destination, emailHint, phoneEnding)
+
+    /** False when no code can be sent to this account: a recovery code is the only way in. */
+    val canSend: Boolean get() = smsAvailable ?: emailAvailable ?: true
+}
+
+/** A code was sent: where to, for how long it works, and when another may be asked for. */
 @Serializable
 data class CodeSent(
     val sent: Boolean = false,
+    val channel: String? = null,
+    val destination: String? = null,
     val phoneEnding: String? = null,
+    val emailHint: String? = null,
     val expiresIn: Int? = null,
     val resendIn: Int = 0,
     val codeLength: Int = 6,
-)
+) {
+    val shownTo: String? get() = shownDestination(destination, emailHint, phoneEnding)
+}
 
 /** GET /api/users/me/two-factor: this account's two-step verification, and what the server can do. */
 @Serializable
 data class TwoFactorOverview(
-    /** The server can text codes and its database is ready, so it can be turned on. */
+    /** The server can send codes one way or another and its database is ready, so it can be turned on. */
     val available: Boolean = false,
     val schemaReady: Boolean = true,
-    val smsAvailable: Boolean = false,
+    /** The server can text codes. Null from a server that only emails them. */
+    val smsAvailable: Boolean? = null,
+    /** The server can email codes. Null from a server that only texts them. */
+    val emailAvailable: Boolean? = null,
     val enabled: Boolean = false,
+    /** From servers that do both: whether a code can reach this account now. */
+    val codeAvailable: Boolean? = null,
+    val channel: String? = null,
+    val destination: String? = null,
     val phoneEnding: String? = null,
+    val emailHint: String? = null,
     val enabledAt: String? = null,
     val recoveryCodesLeft: Int = 0,
     val codeLength: Int = 6,
-)
+) {
+    val canEmail: Boolean get() = emailAvailable == true
+    val canText: Boolean get() = smsAvailable == true
+
+    /** Whether this server sends codes by email at all, or by text at all, set up or not. */
+    val speaksEmail: Boolean get() = emailAvailable != null
+    val speaksSms: Boolean get() = smsAvailable != null
+
+    /**
+     * How codes reach this account while it is on. Null when it is off -- or
+     * on with nowhere to send them: turned on for text messages on a server
+     * that now only emails, which a recovery code then answers.
+     */
+    val codeChannel: CodeChannel? get() = if (!enabled) null else channelOf(channel, emailHint, phoneEnding)
+
+    val shownTo: String? get() = if (enabled) shownDestination(destination, emailHint, phoneEnding) else null
+
+    /** Whether a code can be sent to this account now. */
+    val codeReachable: Boolean get() = codeAvailable ?: when (codeChannel) {
+        CodeChannel.EMAIL -> canEmail
+        CodeChannel.SMS -> canText
+        null -> false
+    }
+}
 
 /**
  * One step of a change to two-step verification: the code the server is
  * waiting for, and -- once [done] -- what changed.
  *
- * Turning it on, moving it to a new number, turning it off and new recovery
- * codes are each start -> confirm. Moving to a new number can take two codes,
- * the current phone's first ([stage] "current") and then the new one's
- * ("new"); a confirm that is not [done] is the next of them.
+ * Turning it on, moving it to a new address or number, turning it off and new
+ * recovery codes are each start -> confirm. A move can take two codes, the
+ * current address's or phone's first ([stage] "current") and then the new
+ * one's ("new"); a confirm that is not [done] is the next of them.
  */
 @Serializable
 data class TwoFactorStage(
     val done: Boolean = false,
-    /** phone, disable or recovery. */
+    /** email, phone, disable or recovery. */
     val action: String = "",
-    /** current: the phone codes go to now; new: the number being moved to. */
+    /** current: where codes go now; new: the address or number being moved to. */
     val stage: String = "",
+    val channel: String? = null,
+    val destination: String? = null,
     val phoneEnding: String? = null,
+    val emailHint: String? = null,
     val codeLength: Int = 6,
-    /** The current phone may be answered with a recovery code instead. Never a new number. */
+    /** The current address or phone may be answered with a recovery code instead. Never a new one. */
     val recoveryAllowed: Boolean = false,
     val sent: Boolean = false,
     val resendIn: Int = 0,
     val expiresIn: Int? = null,
-    /** The change is under way but its text could not be sent; ask again, or use a recovery code. */
+    /** The change is under way but its code could not be sent; ask again, or use a recovery code. */
     val error: StageProblem? = null,
     /** Once done: whether it is now on. */
     val enabled: Boolean? = null,
     /** Once done, when it was turned on or new ones were asked for. Shown once, never again. */
     val recoveryCodes: List<String>? = null,
     val recoveryCodesLeft: Int? = null,
-)
+) {
+    val shownTo: String? get() = shownDestination(destination, emailHint, phoneEnding)
+
+    /** How this stage's code goes, where the answer says. */
+    val stageChannel: CodeChannel? get() = channelOf(channel, emailHint, phoneEnding)
+}
 
 @Serializable
 data class StageProblem(val code: String = "", val message: String = "", val retryAfter: Int = 0)
@@ -310,6 +404,12 @@ data class ServerConfigInfo(
     val thumbnailFormat: Int? = null,
     /** Present when the server can make thumbnails ahead of time; see ThumbnailScanProgress. */
     val thumbnailScanSeconds: Int? = null,
+    /**
+     * The server keeps a client's picture of a photo it cannot make a
+     * thumbnail of itself: one over its decode limit, or in a format it
+     * cannot read. Absent before 5.4.1, whose servers keep video frames only.
+     */
+    val clientPhotoThumbnails: Boolean = false,
 )
 
 /**

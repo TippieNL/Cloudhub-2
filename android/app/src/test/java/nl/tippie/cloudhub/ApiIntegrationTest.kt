@@ -421,6 +421,20 @@ class ApiIntegrationTest {
                 rows.write(0x40)
             }
         }
+        // 8-bit RGB.
+        return pngOf(width, height, bitDepth = 8, colorType = 2, rows.toByteArray())
+    }
+
+    /**
+     * A photo past the server's decode limit that costs nothing to send: one
+     * bit a pixel, all black, so 54 megapixels deflate to a few kilobytes.
+     */
+    private fun blankPng(width: Int, height: Int): ByteArray {
+        val row = 1 + (width + 7) / 8  // no filter, then eight pixels a byte
+        return pngOf(width, height, bitDepth = 1, colorType = 0, ByteArray(row * height))
+    }
+
+    private fun pngOf(width: Int, height: Int, bitDepth: Int, colorType: Int, rows: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()
         fun chunk(type: String, data: ByteArray) {
             val crc = CRC32().apply { update(type.toByteArray()); update(data) }
@@ -430,9 +444,10 @@ class ApiIntegrationTest {
             out.write(ByteBuffer.allocate(4).putInt(crc.value.toInt()).array())
         }
         out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
-        // 8-bit RGB, no interlace.
-        chunk("IHDR", ByteBuffer.allocate(13).putInt(width).putInt(height).put(8).put(2).put(0).put(0).put(0).array())
-        chunk("IDAT", ByteArrayOutputStream().also { z -> DeflaterOutputStream(z).use { it.write(rows.toByteArray()) } }.toByteArray())
+        // No interlace.
+        chunk("IHDR", ByteBuffer.allocate(13).putInt(width).putInt(height)
+            .put(bitDepth.toByte()).put(colorType.toByte()).put(0).put(0).put(0).array())
+        chunk("IDAT", ByteArrayOutputStream().also { z -> DeflaterOutputStream(z).use { it.write(rows) } }.toByteArray())
         chunk("IEND", ByteArray(0))
         return out.toByteArray()
     }
@@ -526,11 +541,39 @@ class ApiIntegrationTest {
             .header("X-CSRF-Token", http.csrfToken).build()).execute().use { it.code }
         assertEquals(403, refused, "a frame from the old app was accepted")
 
-        assertTrue(api.contributeVideoThumbnail("$scratch/unreadable.mp4", frame).success)
+        assertTrue(api.contributeThumbnail("$scratch/unreadable.mp4", frame).success)
         val entry = api.list(scratch).first { it.name == "unreadable.mp4" }
         assertTrue(entry.hasThumbnail, "the frame this app sent was not kept")
         val served = http.okHttp.newCall(Request.Builder().url(api.thumbnailUrl(entry)).build()).execute().use { it.code }
         assertEquals(200, served)
+    }
+
+    @Test fun `24 a photo too large for the server to thumbnail takes the app's picture instead`() = runBlocking {
+        requireServer()
+        val config = api.config()
+        assumeTrue("this server keeps no thumbnails ahead of time", config.thumbnailScanSeconds != null)
+        assertTrue(config.clientPhotoThumbnails, "the server does not say it keeps photo thumbnails from clients")
+        assertTrue(api.takesPhotoThumbnails, "reading the config did not tell the tiles")
+        // 9000 x 6000 is 54 megapixels, over the server's 50 MP decode limit:
+        // what a phone's 108 MP mode or a panorama makes. The viewer showed
+        // such a photo at once; its tile showed a file icon for good.
+        put("$scratch/panorama.png", blankPng(9000, 6000))
+        val entry = api.list(scratch).first { it.name == "panorama.png" }
+        val refused = http.okHttp.newCall(Request.Builder().url(api.thumbnailUrl(entry)).build()).execute().use { it.code }
+        assertEquals(422, refused, "the server made a thumbnail of a photo over its limit")
+
+        val picture = java.util.Base64.getEncoder().encodeToString(png(512, 341))
+        assertTrue(api.contributeThumbnail(entry.path, picture).success)
+        val thumbnail = http.okHttp.newCall(Request.Builder().url(api.thumbnailUrl(entry)).build()).execute().use { response ->
+            assertEquals(200, response.code, "the picture the app made was not kept")
+            response.body!!.bytes()
+        }
+        assertEquals(512 to 341, webpSize(thumbnail))
+
+        // A photo the server can make a thumbnail of is still its own to make.
+        put("$scratch/small.png", png(64, 48))
+        val error = runCatching { api.contributeThumbnail("$scratch/small.png", picture) }.exceptionOrNull()
+        assertEquals(400, (error as? ApiError)?.status, "a photo the server can thumbnail took a client's picture: $error")
     }
 
     @Test fun `99 clean up`() = runBlocking {

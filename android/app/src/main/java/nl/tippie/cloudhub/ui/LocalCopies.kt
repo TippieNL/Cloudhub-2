@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import coil.imageLoader
 import kotlinx.coroutines.Dispatchers
@@ -67,16 +68,30 @@ internal object LocalCopies {
     fun isStale(modifiedAtMs: Long, nowMs: Long): Boolean = nowMs - modifiedAtMs > KEEP_MS
 
     /**
+     * The type another app is told a document is, for opening it there.
+     *
+     * Android's own table first. Text the table does not know -- a .md, a
+     * .log, a .yaml -- is still text, and an editor will take it as such;
+     * anything else unknown goes out typed as anything, for the apps that
+     * take any file at all.
+     */
+    fun documentType(ext: String, known: (String) -> String?): String {
+        val lower = ext.lowercase()
+        return known(lower)
+            ?: if (lower in FileEntry.TEXT) "text/plain" else "*/*"
+    }
+
+    /**
      * Copy [entry] into the shared folder and return the URI to hand out.
      *
      * [cachedAs] is the URL the viewer loaded the photo from, which is what
-     * the image cache files it under.
+     * the image cache files it under; null for a file no image cache holds.
      */
     // Coil 2 still marks reading its disk cache experimental. It is how the
     // bytes already on the phone are reused instead of downloaded twice, and
     // a change to it would be a compile error on the next Coil, not a surprise.
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
-    suspend fun copyOf(context: Context, api: CloudHubApi, entry: FileEntry, cachedAs: String): Uri =
+    suspend fun copyOf(context: Context, api: CloudHubApi, entry: FileEntry, cachedAs: String?): Uri =
         withContext(Dispatchers.IO) {
             val root = File(context.cacheDir, FOLDER)
             val now = System.currentTimeMillis()
@@ -87,7 +102,7 @@ internal object LocalCopies {
             val folder = File(root, UUID.randomUUID().toString()).apply { mkdirs() }
             val file = File(folder, fileName(entry.name))
             try {
-                val cached = context.imageLoader.diskCache?.openSnapshot(cachedAs)
+                val cached = if (cachedAs == null) null else context.imageLoader.diskCache?.openSnapshot(cachedAs)
                 if (cached != null) {
                     cached.use { snapshot ->
                         snapshot.data.toFile().inputStream().use { input ->
@@ -106,6 +121,17 @@ internal object LocalCopies {
             }
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         }
+
+    /**
+     * Open a copied document in whichever app handles its type: the one the
+     * phone uses for PDFs, say, rather than a chooser on every tap.
+     */
+    fun viewIntent(uri: Uri, entry: FileEntry): Intent {
+        val type = documentType(entry.ext) { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
+        return Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, type)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
 
     /**
      * The chooser for one hand-off, with read access granted to whichever app

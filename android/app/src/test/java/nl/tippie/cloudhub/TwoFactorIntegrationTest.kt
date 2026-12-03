@@ -8,6 +8,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import nl.tippie.cloudhub.net.ApiError
 import nl.tippie.cloudhub.net.CloudHubApi
 import nl.tippie.cloudhub.net.CloudHubClient
+import nl.tippie.cloudhub.net.CodeChannel
 import nl.tippie.cloudhub.net.InMemoryCookieStore
 import nl.tippie.cloudhub.net.PinnedCertificates
 import okhttp3.MediaType.Companion.toMediaType
@@ -183,7 +184,9 @@ class TwoFactorIntegrationTest {
         val second = assertNotNull(result.twoFactor)
         assertEquals(ending, second.phoneEnding)
         assertEquals(6, second.codeLength)
-        assertTrue(second.smsAvailable)
+        assertEquals(true, second.smsAvailable)
+        assertTrue(second.canSend)
+        assertEquals(CodeChannel.SMS, second.codeChannel)
         assertFalse(second.codeSent, "nothing is texted until the app asks")
         assertTrue(client.csrfToken.isNotEmpty(), "the code step needs the new session's token")
 

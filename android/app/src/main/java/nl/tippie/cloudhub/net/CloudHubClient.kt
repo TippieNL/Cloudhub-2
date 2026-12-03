@@ -27,6 +27,17 @@ class CloudHubClient(
     /** Set after signing in; sent on every mutating request. */
     @Volatile var csrfToken: String = ""
 
+    /**
+     * Signing out: the session cookie and its token, from memory as well as
+     * from disk. Only the saved copy used to be removed, so the session went
+     * on being sent until the app was closed -- and was written back to disk
+     * with the next cookie the server set.
+     */
+    fun forgetSession() {
+        cookieStore.clear()
+        csrfToken = ""
+    }
+
     private val trustManager = PinningTrustManager(pins)
 
     val okHttp: OkHttpClient = OkHttpClient.Builder()
