@@ -227,11 +227,13 @@ class CertificatePins(private val settings: Settings) : PinnedCertificates {
  * screen.
  */
 object ServerAddress {
+    private val SCHEME = Regex("(?i)^https?://.*")
+
     fun normalise(input: String?): String? {
         if (input == null) return null
         var url = input.trim()
         if (url.isEmpty()) return null
-        if (!url.matches(Regex("(?i)^https?://.*"))) url = "https://$url"
+        if (!hasScheme(url)) url = "https://$url"
         url = url.trimEnd('/')
         if (url.endsWith("/index.php", ignoreCase = true)) url = url.dropLast(10)
         if (url.isEmpty()) return null
@@ -241,6 +243,60 @@ object ServerAddress {
     }
 
     fun isInsecure(url: String) = url.startsWith("http://", ignoreCase = true)
+
+    /** Whether http:// or https:// was typed, rather than left to the app. */
+    fun hasScheme(input: String): Boolean = input.trim().matches(SCHEME)
+
+    /** The same address over plain http. */
+    fun plainHttp(url: String): String = "http://" + url.substringAfter("://")
+
+    /**
+     * Whether [host] is on a private network -- this one, a VPN, a tailnet --
+     * rather than the internet, judged from the address as typed.
+     *
+     * The only places where a server is tried over plain http without being
+     * asked: there the server is reached over the LAN, or a tunnel that is
+     * encrypted itself (Tailscale's 100.64.0.0/10 and fd7a:115c:a1e0::/48,
+     * its MagicDNS names under ts.net). A public name that will not speak
+     * https is never tried over http unasked, since the password would cross
+     * the internet in the clear. Names are not looked up for this: whoever
+     * answers DNS on a hostile network could make any name look private.
+     */
+    fun isPrivate(host: String): Boolean {
+        val name = host.trim().lowercase().removePrefix("[").removeSuffix("]").removeSuffix(".")
+        if (name.isEmpty()) return false
+        ipv4(name)?.let { (a, b) ->
+            return a == 10 || a == 127 ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                (a == 169 && b == 254) ||
+                (a == 100 && b in 64..127)
+        }
+        if (':' in name) {
+            if (name == "::1") return true
+            val first = name.substringBefore(':').padStart(4, '0')
+            return first.startsWith("fc") || first.startsWith("fd") ||
+                first.startsWith("fe8") || first.startsWith("fe9") ||
+                first.startsWith("fea") || first.startsWith("feb")
+        }
+        return name == "localhost" || '.' !in name ||
+            PRIVATE_SUFFIXES.any { name.endsWith(it) }
+    }
+
+    private val PRIVATE_SUFFIXES = listOf(
+        ".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost", ".ts.net",
+    )
+
+    /** The first two octets of a dotted IPv4 address, or null when [name] is not one. */
+    private fun ipv4(name: String): Pair<Int, Int>? {
+        val parts = name.split('.')
+        if (parts.size != 4) return null
+        val octets = parts.map { part ->
+            if (part.isEmpty() || part.length > 3 || !part.all(Char::isDigit)) return null
+            part.toInt().takeIf { it in 0..255 } ?: return null
+        }
+        return octets[0] to octets[1]
+    }
 }
 
 /**

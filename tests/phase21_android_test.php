@@ -240,6 +240,18 @@ $checks['the address is not baked into the APK'] =
     str_contains($stores, 'var serverUrl') && !preg_match('#https?://[a-z0-9.-]+\.[a-z]{2,}#i', $gradle);
 $checks['a typed address is normalised'] = str_contains($stores, 'object ServerAddress');
 $checks['plain http is flagged rather than silently accepted'] = str_contains($stores, 'fun isInsecure');
+// A bare address is tried over https, and over plain http only where that
+// cannot hand a password to the internet: a private address, typed without a
+// scheme, where https found nothing speaking TLS -- never past a certificate
+// question. See ServerProbeTest, which also runs it against a real socket.
+$probe = $read($kotlin.'/net/ServerProbe.kt');
+$checks['a bare address of a plain-http home server is found, a public one is not tried over http'] =
+    str_contains($read($kotlin.'/ui/Screens.kt'), 'ServerProbe.find(input)')
+    && str_contains($probe, 'if (!ServerAddress.hasScheme(typed) && host != null && ServerAddress.isPrivate(host) && noTls(failure)) {')
+    && str_contains($probe, 'if (chain.any { it is CertificateException || it is SSLPeerUnverifiedException }) return false')
+    && str_contains($probe, 'untrusted(failure)?.let { return Result.Untrusted(it) }')
+    && str_contains($stores, 'fun isPrivate(host: String): Boolean')
+    && is_file($root.'/android/app/src/test/java/nl/tippie/cloudhub/ServerProbeTest.kt');
 
 // --- the tests that do the real work -----------------------------------------
 $checks['the API is tested against a live server'] =
