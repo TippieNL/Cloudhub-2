@@ -65,11 +65,14 @@ import kotlin.coroutines.cancellation.CancellationException
 val CARD_CORNER = 18.dp
 val CARD_PREVIEW_RATIO = 4f / 3f
 val CARD_TEXT_HEIGHT = 58.dp
+/** The text under an Extra small card: the name on one line, beside the menu. */
+val CARD_TEXT_HEIGHT_COMPACT = 36.dp
 val ROW_HEIGHT = 68.dp
 
 /** Roughly how tall a grid card is, for sizing the skeleton to the viewport. */
-fun cardHeightDp(columnWidthDp: Int): Int =
-    (columnWidthDp / CARD_PREVIEW_RATIO).toInt() + CARD_TEXT_HEIGHT.value.toInt()
+fun cardHeightDp(columnWidthDp: Int, compact: Boolean = false): Int =
+    (columnWidthDp / CARD_PREVIEW_RATIO).toInt() +
+        (if (compact) CARD_TEXT_HEIGHT_COMPACT else CARD_TEXT_HEIGHT).value.toInt()
 
 /**
  * The grid card's shape, filled by whoever is calling.
@@ -82,6 +85,8 @@ fun cardHeightDp(columnWidthDp: Int): Int =
 fun FileCardScaffold(
     modifier: Modifier = Modifier,
     container: Color = MaterialTheme.colorScheme.surface,
+    /** An Extra small card: a single line of text under the preview. */
+    compact: Boolean = false,
     preview: @Composable BoxScope.() -> Unit,
     body: @Composable ColumnScope.() -> Unit,
 ) {
@@ -104,8 +109,14 @@ fun FileCardScaffold(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(min = CARD_TEXT_HEIGHT)
-                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 6.dp),
+                    .heightIn(min = if (compact) CARD_TEXT_HEIGHT_COMPACT else CARD_TEXT_HEIGHT)
+                    .then(
+                        if (compact) Modifier.padding(start = 8.dp, end = 0.dp, top = 2.dp, bottom = 2.dp)
+                        else Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 6.dp)
+                    ),
+                // The one line of a compact card sits in the middle of its
+                // strip; the others are laid out from the top, as they were.
+                verticalArrangement = if (compact) Arrangement.Center else Arrangement.Top,
                 content = body,
             )
         }
@@ -229,19 +240,30 @@ fun SkeletonBlock(
  * content is worse than silence, and the list announces "Loading" once.
  */
 @Composable
-fun SkeletonTile(modifier: Modifier = Modifier) {
+fun SkeletonTile(modifier: Modifier = Modifier, compact: Boolean = false) {
     FileCardScaffold(
         modifier = modifier.clearAndSetSemantics { },
+        compact = compact,
         preview = { SkeletonBlock(Modifier.fillMaxSize(), corner = 0.dp) },
         body = {
-            SkeletonBlock(Modifier.fillMaxWidth(0.75f).height(14.dp))
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                SkeletonBlock(Modifier.width(52.dp).height(11.dp))
-                Spacer(Modifier.weight(1f))
-                // Where the overflow button will be, so it does not pop in.
-                SkeletonBlock(Modifier.size(18.dp), corner = 9.dp)
-                Spacer(Modifier.width(10.dp))
+            if (compact) {
+                // The name, and where the overflow button will be.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SkeletonBlock(Modifier.weight(1f).height(11.dp))
+                    Spacer(Modifier.width(10.dp))
+                    SkeletonBlock(Modifier.size(16.dp), corner = 8.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+            } else {
+                SkeletonBlock(Modifier.fillMaxWidth(0.75f).height(14.dp))
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SkeletonBlock(Modifier.width(52.dp).height(11.dp))
+                    Spacer(Modifier.weight(1f))
+                    // Where the overflow button will be, so it does not pop in.
+                    SkeletonBlock(Modifier.size(18.dp), corner = 9.dp)
+                    Spacer(Modifier.width(10.dp))
+                }
             }
         },
     )
@@ -289,6 +311,10 @@ fun FileTile(
     onMenu: () -> Unit,
     modifier: Modifier = Modifier,
     favorite: Boolean = false,
+    /** Extra small: the name on one line beside the menu, and no size. */
+    compact: Boolean = false,
+    /** Draw a photo from the photo itself; see [PreviewGrid.wantsOriginal]. */
+    sharp: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -310,28 +336,46 @@ fun FileTile(
             ),
         container = if (selected) MaterialTheme.colorScheme.primaryContainer
         else MaterialTheme.colorScheme.surface,
+        compact = compact,
         preview = {
-            Preview(api, entry, Modifier.fillMaxSize())
-            if (favorite) FavoriteBadge(Modifier.align(Alignment.TopEnd).padding(8.dp))
+            Preview(api, entry, Modifier.fillMaxSize(), sharp = sharp)
+            if (favorite) {
+                FavoriteBadge(Modifier.align(Alignment.TopEnd).padding(if (compact) 4.dp else 8.dp))
+            }
         },
         body = {
-            Text(
-                entry.name,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            if (compact) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        entry.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onMenu, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.MoreVert, "Actions for ${entry.name}", Modifier.size(16.dp))
+                    }
+                }
+            } else {
                 Text(
-                    subtitle(entry, showFolder),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    entry.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onMenu, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.MoreVert, "Actions for ${entry.name}", Modifier.size(18.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        subtitle(entry, showFolder),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onMenu, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.MoreVert, "Actions for ${entry.name}", Modifier.size(18.dp))
+                    }
                 }
             }
         },
@@ -419,11 +463,11 @@ val FAVORITE_GOLD = Color(0xFFF2C14E)
  * on screen.
  */
 @Composable
-private fun Preview(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
+private fun Preview(api: CloudHubApi, entry: FileEntry, modifier: Modifier, sharp: Boolean = false) {
     when (entry.kind) {
         FileEntry.Kind.FOLDER -> FolderGlyph(modifier)
 
-        FileEntry.Kind.IMAGE -> PhotoThumbnail(api, entry, modifier)
+        FileEntry.Kind.IMAGE -> PhotoThumbnail(api, entry, modifier, sharp)
 
         FileEntry.Kind.VIDEO -> Box(modifier, contentAlignment = Alignment.Center) {
             // The server's frame where it has one or makes them itself, and
@@ -540,26 +584,61 @@ private fun ThumbnailImage(
  * [PhotoThumbnails] for which failures lead where).
  */
 @Composable
-private fun PhotoThumbnail(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
+private fun PhotoThumbnail(api: CloudHubApi, entry: FileEntry, modifier: Modifier, sharp: Boolean = false) {
     val url = api.thumbnailUrl(entry).toString()
     var fromPhoto by remember(url) { mutableStateOf(PhotoThumbnails.refused(url)) }
     if (fromPhoto) {
         PhotoFromOriginal(api, entry, modifier)
     } else {
-        ThumbnailImage(
-            url = url,
-            description = entry.name,
-            modifier = modifier,
-            fallback = { e ->
-                PhotoThumbnails.fromOriginal(e).also { refused ->
-                    if (refused) {
-                        PhotoThumbnails.markRefused(url)
-                        fromPhoto = true
+        Box(modifier) {
+            ThumbnailImage(
+                url = url,
+                description = entry.name,
+                modifier = Modifier.fillMaxSize(),
+                fallback = { e ->
+                    PhotoThumbnails.fromOriginal(e).also { refused ->
+                        if (refused) {
+                            PhotoThumbnails.markRefused(url)
+                            fromPhoto = true
+                        }
                     }
-                }
-            },
-        )
+                },
+            )
+            if (sharp) SharpPhoto(api, entry, Modifier.fillMaxSize())
+        }
     }
+}
+
+/**
+ * The photo itself, over its thumbnail, for a card too big for the thumbnail
+ * to fill without going soft -- see [PreviewGrid.wantsOriginal].
+ *
+ * The thumbnail underneath is drawn first and stays until this arrives, so
+ * the card is never blank and a slow photo is only late, never missing: this
+ * draws nothing at all while loading or after a failure.
+ *
+ * The URL and the loader the viewer uses, so the photo crosses the network
+ * once: opening it from here reads it from the disk cache this filled. Decoded
+ * at the size of the card, not of the photo, and as a still -- a card is a
+ * preview, not a player, even for a GIF.
+ */
+@Composable
+private fun SharpPhoto(api: CloudHubApi, entry: FileEntry, modifier: Modifier) {
+    val context = LocalContext.current
+    val url = remember(entry.path, entry.modified) { api.previewUrl(entry.path, entry.modified).toString() }
+    val request = remember(url) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .decoderFactory(BitmapFactoryDecoder.Factory())
+            .crossfade(true)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = modifier,
+    )
 }
 
 /**

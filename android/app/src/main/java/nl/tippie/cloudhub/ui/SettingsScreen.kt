@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.PhotoSizeSelectLarge
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
@@ -64,6 +65,9 @@ fun SettingsScreen(
     /** Grid or list: the files screen's own, so changing it here changes it there. */
     grid: Boolean,
     onGrid: (Boolean) -> Unit,
+    /** The size of the grid's cards: the files screen's own as well. */
+    preview: PreviewSize,
+    onPreview: (PreviewSize) -> Unit,
     /** How far the server's thumbnails have got; see rememberThumbnailStatus(). */
     thumbnailStatus: ThumbnailStatus,
     /** Check every photo for a thumbnail now -- null for an account that may not. */
@@ -218,6 +222,16 @@ fun SettingsScreen(
                     supporting = if (grid) "Pictures first, in a grid" else "Names first, in a list",
                     checked = grid,
                     onChange = onGrid,
+                )
+                SettingsDivider()
+                // Offered with the list on too, so it is already right when
+                // the grid is next opened; it says so rather than looking
+                // like it does nothing.
+                SettingsRow(
+                    icon = Icons.Default.PhotoSizeSelectLarge,
+                    title = "Preview size",
+                    supporting = if (grid) "Or pinch the grid" else "For the grid",
+                    trailing = { PreviewSizeStepper(size = preview, onChange = onPreview) },
                 )
             }
 

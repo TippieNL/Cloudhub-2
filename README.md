@@ -1017,11 +1017,48 @@ does not know opens at Name. The grid switch in Settings used to be saved and
 never read, so every launch opened in the grid whatever it said; it now decides,
 and it and the bar's toggle are one setting.
 
+**Preview size** (Android 5.5) makes the grid's cards larger or smaller, in four
+steps:
+
+| Size | Narrowest card | Columns on a phone (360–430 dp) |
+|---|---|---|
+| Extra small | 72 dp | 4 |
+| Small | 100 dp | 3 |
+| Medium — the default, the grid as it was | 158 dp | 2 |
+| Large | 300 dp | 1 |
+
+A size is the narrowest a card may be, and the grid fits as many as there is
+room for, so a tablet or a phone on its side gets more columns at every size.
+There are three ways to change it, and they are one setting: **pinch** the grid
+(fingers apart for larger, together for smaller, one size per pinch, with a light
+tick as it changes), the **−/+ under Preview size** in the overflow menu (the menu
+stays open, so the grid can be watched changing behind it), and the same control
+in **Settings → Appearance**. It is remembered like the sort, and the Favorites
+grid uses it too. The list view keeps its one size of row; the menu offers the
+control only in the grid. Changing size keeps your place: the file at the top
+of the screen stays there.
+
+Extra small cards show the name on one line beside the menu, without the size —
+at four across there is room for about six characters of a name, which is the
+price of seeing twice as many files. One finger still scrolls, taps and
+long-presses as before; a pinch is only ever two fingers.
+
+**Large draws the photo, not the thumbnail.** The server's thumbnails are 512 px
+on their longest side, which fills a Medium card, but one card across a phone is
+about 1,000–1,400 px wide and a stretched thumbnail is plainly soft. So at Large,
+and only where a card is more than 640 px wide, a photo's card draws the
+thumbnail first and then the photo itself over it — the same URL and cache as
+the viewer, so opening it afterwards costs nothing, decoded at the card's size
+and as a still. That is several megabytes per photo instead of about 30 KB,
+which matters on mobile data; every other size downloads exactly what it did
+before. If the photo does not come, the thumbnail stays. Videos keep the
+server's 512 px frame at every size.
+
 **Settings** covers what previously needed a reinstall: the account and its
 role, changing your own password, the server address and how to change it,
 storage, the duplicate finder and photo thumbnails, the theme (system, light or dark — the app
 used to follow the phone with no override), whether folders open as a grid or a
-list, how many videos have a saved position and a way to forget them, the
+list and the size of the grid's previews, how many videos have a saved position and a way to forget them, the
 thumbnail and video caches with a way to clear each, how many uploads are still
 queued, and signing out.
 
@@ -1718,6 +1755,7 @@ Which key signed what, by certificate SHA-256 (`apksigner verify --print-certs`)
 | 4.8 of PR #9 (two-step codes by email, built from 4.7) | `ac0ba564…bc7c7ca6` |
 | 5.3 | `36844370…0e34c905` |
 | 5.4, 5.4.1 | `f5236cfd…5d3d3e6a` |
+| 5.5 | `3d1ad980…47cf75cd` |
 
 No earlier key was available where 5.3 was built, nor where 5.4 was, so each
 installs only after the app on the phone is uninstalled. 5.4.1 is signed with
@@ -1725,6 +1763,10 @@ installs only after the app on the phone is uninstalled. 5.4.1 is signed with
 the phone. Keep that `keystore.jks` and `keystore.properties`, and put them back
 in `android/` before building the next version, so that it installs as an
 update too.
+
+5.4.1's keystore was not available where 5.5 was built either, so 5.5 has a key
+of its own and installs over 5.4.1 only after uninstalling — or after signing it
+again with 5.4's keystore, if you kept it (below).
 
 An APK already built can be moved onto a key you kept instead. Signing it again
 replaces the signature it has:

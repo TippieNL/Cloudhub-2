@@ -604,8 +604,10 @@ $checks['the entrance is read while drawing'] =
 $checks['breadcrumb segments are targets, and scroll'] =
     str_contains($files, 'private fun Crumb(') && str_contains($files, 'horizontalScroll(scroll)')
     && str_contains($files, 'scroll.animateScrollTo(scroll.maxValue)');
+// At the chosen preview size (phase 51): the narrowest a card may be, and
+// as many columns as the screen has room for.
 $checks['the grid adapts to the screen it is on'] =
-    str_contains($files, 'GridCells.Adaptive(minSize = GRID_MIN_CELL)');
+    str_contains($files, 'GridCells.Adaptive(minSize = preview.minCell)');
 
 
 $bad = false;

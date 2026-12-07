@@ -89,7 +89,7 @@ $checks['and read back through the same names'] =
     && str_contains($state, 'set(value) { settings.sortChoice = value.name }')
     && str_contains($state, 'entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: NAME');
 $checks['a launch opens the way the app was left'] =
-    str_contains($state, 'MutableStateFlow(FilesState(sort = memory.sort, grid = memory.grid))')
+    str_contains($state, 'MutableStateFlow(FilesState(sort = memory.sort, grid = memory.grid, preview = memory.preview))')
     && str_contains($main, 'FilesViewModel(app.api, SettingsViewMemory(app.settings))');
 $checks['grid or list is saved the same way'] =
     str_contains($state, 'memory.grid = grid')
