@@ -63,6 +63,7 @@ fun FavoritesScreen(
     val entries = state.favoriteEntries
     val filter = FavoriteRules.effective(chosen, entries)
     val shown = entries.filter(filter::matches)
+    val sharp = rememberSharpPreviews(state.preview)
     val counts = FavoriteRules.counts(entries)
 
     Scaffold(
@@ -116,12 +117,14 @@ fun FavoritesScreen(
                         detail = "Star a photo, a video or any file from its menu, or from the viewer, and it will be kept here.",
                     )
 
+                // The folders' size, and pinched the same way: one choice of
+                // size for every grid, rather than one per screen.
                 state.grid -> LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = GRID_MIN_CELL),
+                    columns = GridCells.Adaptive(minSize = state.preview.minCell),
                     contentPadding = PaddingValues(GRID_PADDING),
                     horizontalArrangement = Arrangement.spacedBy(GRID_GAP),
                     verticalArrangement = Arrangement.spacedBy(GRID_GAP),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().pinchToResize(model::resizePreviews),
                 ) {
                     items(shown, key = { it.path }) { entry ->
                         FileTile(
@@ -132,6 +135,8 @@ fun FavoritesScreen(
                             onMenu = { menuFor = entry },
                             modifier = Modifier.animateItem(),
                             favorite = true,
+                            compact = state.preview.compact,
+                            sharp = sharp,
                         )
                     }
                 }

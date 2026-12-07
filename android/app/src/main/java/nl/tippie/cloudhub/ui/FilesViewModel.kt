@@ -53,6 +53,8 @@ data class FilesState(
     val searchError: String? = null,
     val sort: Sort = Sort.NAME,
     val grid: Boolean = true,
+    /** How big the grid draws its cards; the list is not affected. */
+    val preview: PreviewSize = PreviewSize.DEFAULT,
     /**
      * The paths this account has starred.
      *
@@ -152,7 +154,8 @@ data class FilesState(
 }
 
 /**
- * Where the files screen keeps its sort and its grid-or-list between launches.
+ * Where the files screen keeps its sort, its grid-or-list and the size of its
+ * previews between launches.
  *
  * An interface so the model can be built with nothing Android underneath it:
  * the app hands it [SettingsViewMemory], a test an [InMemoryViewMemory].
@@ -160,6 +163,7 @@ data class FilesState(
 interface ViewMemory {
     var sort: FilesState.Sort
     var grid: Boolean
+    var preview: PreviewSize
 }
 
 /** Kept in the app's preferences, as the web app keeps them in localStorage. */
@@ -170,12 +174,16 @@ class SettingsViewMemory(private val settings: Settings) : ViewMemory {
     override var grid: Boolean
         get() = settings.gridView
         set(value) { settings.gridView = value }
+    override var preview: PreviewSize
+        get() = PreviewSize.of(settings.previewSize)
+        set(value) { settings.previewSize = value.name }
 }
 
 /** Kept only as long as it exists: the default, and what the tests use. */
 class InMemoryViewMemory(
     override var sort: FilesState.Sort = FilesState.Sort.NAME,
     override var grid: Boolean = true,
+    override var preview: PreviewSize = PreviewSize.DEFAULT,
 ) : ViewMemory
 
 class FilesViewModel(
@@ -184,7 +192,7 @@ class FilesViewModel(
 ) : ViewModel() {
 
     // Opened the way it was left, rather than back at Name and the grid.
-    private val _state = MutableStateFlow(FilesState(sort = memory.sort, grid = memory.grid))
+    private val _state = MutableStateFlow(FilesState(sort = memory.sort, grid = memory.grid, preview = memory.preview))
     val state: StateFlow<FilesState> = _state.asStateFlow()
 
     fun start() {
@@ -371,6 +379,25 @@ class FilesViewModel(
     fun setGrid(grid: Boolean) {
         _state.update { it.copy(grid = grid) }
         memory.grid = grid
+    }
+
+    /** The menu's and Settings' choice of size, remembered like the two above. */
+    fun setPreviewSize(size: PreviewSize) {
+        _state.update { it.copy(preview = size) }
+        memory.preview = size
+    }
+
+    /**
+     * A pinch: [steps] sizes larger (positive) or smaller (negative), stopping
+     * at either end. Answers whether the size changed, so a pinch at the end
+     * of the range is not felt as a step that did nothing.
+     */
+    fun resizePreviews(steps: Int): Boolean {
+        val now = _state.value.preview
+        val next = now.stepped(steps)
+        if (next == now) return false
+        setPreviewSize(next)
+        return true
     }
 
     fun dismissMessage() = _state.update { it.copy(message = null) }

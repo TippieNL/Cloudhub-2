@@ -79,6 +79,11 @@ class Settings(context: Context) {
         get() = prefs.getString("sort_choice", null)
         set(value) = prefs.edit().putString("sort_choice", value).apply()
 
+    /** How big the grid draws its cards: a PreviewSize's name, kept like the sort. */
+    var previewSize: String?
+        get() = prefs.getString("preview_size", null)
+        set(value) = prefs.edit().putString("preview_size", value).apply()
+
     /**
      * The server's thumbnail format, as its config last said: in every
      * thumbnail URL, so a launch asks with the URLs the cache already holds

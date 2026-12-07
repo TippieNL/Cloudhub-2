@@ -84,6 +84,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -179,6 +180,7 @@ fun FilesScreen(
                 atRoot = state.path == "/",
                 grid = state.grid,
                 sort = state.sort,
+                preview = state.preview,
                 scrollBehavior = scrollBehavior,
                 overflowOpen = overflow,
                 onUp = { model.open(state.path.substringBeforeLast('/', "").ifEmpty { "/" }) },
@@ -186,6 +188,7 @@ fun FilesScreen(
                 onOverflow = { overflow = it },
                 onRefresh = { model.refresh() },
                 onSort = { model.setSort(it) },
+                onPreviewSize = { model.setPreviewSize(it) },
                 onTrash = onOpenTrash,
                 onStorage = onOpenStorage,
                 onDuplicates = onOpenDuplicates,
@@ -285,6 +288,7 @@ fun FilesScreen(
                 onOpen = { entry -> if (entry.isDirectory) model.open(entry.path) else onOpenFile(entry) },
                 onLongPress = model::toggleSelected,
                 onMenu = { menuFor = it },
+                onResize = model::resizePreviews,
                 onRetry = model::retry,
                 onNewFolder = { showNewFolder = true },
                 revealPath = revealPath,
@@ -400,6 +404,8 @@ private fun BrowserContent(
     onOpen: (FileEntry) -> Unit,
     onLongPress: (String) -> Unit,
     onMenu: (FileEntry) -> Unit,
+    /** A pinch: sizes larger (+) or smaller (-); answers whether it changed. */
+    onResize: (Int) -> Boolean,
     onRetry: () -> Unit,
     onNewFolder: () -> Unit,
     revealPath: String?,
@@ -431,11 +437,11 @@ private fun BrowserContent(
         modifier = Modifier.fillMaxSize(),
     ) { target ->
         when (target) {
-            Shown.SKELETON -> SkeletonList(grid = state.grid)
+            Shown.SKELETON -> SkeletonList(grid = state.grid, preview = state.preview)
             Shown.ERROR -> LoadFailed(state.loadError, onRetry)
             Shown.EMPTY -> EmptyFolder(canWrite = state.canWrite, onNewFolder = onNewFolder)
             Shown.NO_MATCHES -> NoMatches(state.query, searchedEverywhere = state.searchMode, stillSearching = state.searching)
-            Shown.CONTENT -> EntryList(api, state, memory, bar, onOpen, onLongPress, onMenu, revealPath, onRevealed)
+            Shown.CONTENT -> EntryList(api, state, memory, bar, onOpen, onLongPress, onMenu, onResize, revealPath, onRevealed)
         }
     }
 }
@@ -469,7 +475,7 @@ private fun rememberSettledSkeleton(target: Shown): Shown {
 }
 
 @Composable
-private fun SkeletonList(grid: Boolean) {
+private fun SkeletonList(grid: Boolean, preview: PreviewSize) {
     // Every card sweeps from the app's one shimmer clock (see ShimmerClock),
     // read as each card draws; nothing here recomposes while it sweeps.
     val height = LocalConfiguration.current.screenHeightDp
@@ -482,16 +488,18 @@ private fun SkeletonList(grid: Boolean) {
     ) {
         if (grid) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val columns = (maxWidth / GRID_MIN_CELL).toInt().coerceAtLeast(1)
-                val cardHeight = cardHeightDp((maxWidth.value / columns).toInt())
+                // The size the folder will arrive in, so the cards replacing
+                // these are the same shape and the crossfade does not jump.
+                val columns = PreviewGrid.columns(maxWidth.value, preview)
+                val cardHeight = cardHeightDp(PreviewGrid.cellWidthDp(maxWidth.value, preview).toInt(), preview.compact)
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = GRID_MIN_CELL),
+                    columns = GridCells.Adaptive(minSize = preview.minCell),
                     contentPadding = PaddingValues(GRID_PADDING),
                     horizontalArrangement = Arrangement.spacedBy(GRID_GAP),
                     verticalArrangement = Arrangement.spacedBy(GRID_GAP),
                     userScrollEnabled = false,
                 ) {
-                    items(skeletonCount(columns, height, cardHeight)) { SkeletonTile() }
+                    items(skeletonCount(columns, height, cardHeight)) { SkeletonTile(compact = preview.compact) }
                 }
             }
         } else {
@@ -515,6 +523,7 @@ private fun EntryList(
     onOpen: (FileEntry) -> Unit,
     onLongPress: (String) -> Unit,
     onMenu: (FileEntry) -> Unit,
+    onResize: (Int) -> Boolean,
     revealPath: String? = null,
     onRevealed: () -> Unit = {},
 ) {
@@ -642,17 +651,26 @@ private fun EntryList(
         else entrance.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
     }
 
+    /*
+     * The size of the cards. Not part of the arrival: changing it keeps this
+     * grid and its scroll state, so the file at the top of the screen is
+     * still there after a pinch, in its new size, rather than the folder
+     * starting again from the top.
+     */
+    val preview = state.preview
+    val sharp = rememberSharpPreviews(preview)
+
     if (entries.isEmpty()) {
         // A folder on its way: nothing to measure until its items are here.
         Box(Modifier.fillMaxSize())
     } else if (arrival.grid) {
         LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = GRID_MIN_CELL),
+            columns = GridCells.Adaptive(minSize = preview.minCell),
             state = grid,
             contentPadding = PaddingValues(GRID_PADDING),
             horizontalArrangement = Arrangement.spacedBy(GRID_GAP),
             verticalArrangement = Arrangement.spacedBy(GRID_GAP),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().pinchToResize(onResize),
         ) {
             // Keyed by path: a filter re-flows the cards that are still there
             // instead of re-filling every slot, and a file added above keeps
@@ -667,6 +685,8 @@ private fun EntryList(
                     // than a snap; the stagger only touches the first screenful.
                     modifier = Modifier.animateItem().staggered({ entrance.value }, index),
                     favorite = entry.path in state.favorites,
+                    compact = preview.compact,
+                    sharp = sharp,
                 )
             }
         }
@@ -730,10 +750,25 @@ private val ScrollMemorySaver = listSaver<ScrollMemory, Any>(
     },
 )
 
-// Internal so the Favorites grid is laid out exactly like a folder's.
-internal val GRID_MIN_CELL = 158.dp
-internal val GRID_PADDING = 14.dp
-internal val GRID_GAP = 12.dp
+// Internal so the Favorites grid is laid out exactly like a folder's. How
+// narrow a card may be is the chosen PreviewSize's; Medium is the 158 dp
+// every card was before there was a choice.
+internal val GRID_PADDING = PreviewGrid.PADDING_DP.dp
+internal val GRID_GAP = PreviewGrid.GAP_DP.dp
+
+/**
+ * Whether photo cards at this size draw the photo rather than its thumbnail
+ * ([PreviewGrid.wantsOriginal]): worked out once for the grid, from the width
+ * of the window it is in, rather than measured by every card.
+ */
+@Composable
+internal fun rememberSharpPreviews(preview: PreviewSize): Boolean {
+    val widthDp = LocalConfiguration.current.screenWidthDp
+    val density = LocalDensity.current.density
+    return remember(preview, widthDp, density) {
+        PreviewGrid.wantsOriginal(preview, (PreviewGrid.cellWidthDp(widthDp.toFloat(), preview) * density).toInt())
+    }
+}
 
 /** Items past this appear at once: scrolling should never pay for an entrance. */
 private const val STAGGER_LIMIT = 12
@@ -865,6 +900,7 @@ private fun BrowserTopBar(
     atRoot: Boolean,
     grid: Boolean,
     sort: FilesState.Sort,
+    preview: PreviewSize,
     scrollBehavior: TopAppBarScrollBehavior,
     overflowOpen: Boolean,
     onUp: () -> Unit,
@@ -872,6 +908,7 @@ private fun BrowserTopBar(
     onOverflow: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onSort: (FilesState.Sort) -> Unit,
+    onPreviewSize: (PreviewSize) -> Unit,
     onTrash: () -> Unit,
     onStorage: () -> Unit,
     onDuplicates: () -> Unit,
@@ -948,6 +985,22 @@ private fun BrowserTopBar(
                 }
                 SortItem("Largest", Icons.Default.DataUsage, sort == FilesState.Sort.LARGEST) {
                     onOverflow(false); onSort(FilesState.Sort.LARGEST)
+                }
+
+                /*
+                 * The size of the grid's cards. The menu stays open while it
+                 * changes, so the grid can be watched growing or shrinking
+                 * behind it until it looks right. Grid only: the list has one
+                 * size of row, and a control there that changed nothing on
+                 * screen would read as broken.
+                 */
+                if (grid) {
+                    MenuHeading("Preview size")
+                    PreviewSizeStepper(
+                        size = preview,
+                        onChange = onPreviewSize,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    )
                 }
 
                 HorizontalDivider(Modifier.padding(vertical = 6.dp))

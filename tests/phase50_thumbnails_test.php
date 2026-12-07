@@ -715,11 +715,21 @@ $checks['the app draws thumbnails through a cache of their own'] =
 // cannot read -- and then at the server's thumbnail size. Never for a failure
 // to reach the server: that is retried, and fetching photos of several
 // megabytes in place of 30 KB thumbnails would only make it worse.
+//
+// One exception, asked for by choosing it (phase 51): at the Large preview
+// size a card is twice the thumbnail's width on a phone, and the photo is
+// drawn over the thumbnail so the card is not soft. The thumbnail is still
+// drawn first, and stays if the photo does not come -- the photo is never a
+// fallback for a failure.
 $cards = $kt('ui/FileCards.kt');
 $photoRules = $kt('ui/PhotoThumbnails.kt');
 $checks['and opens the original only in the viewer, or for a photo the server will not thumbnail'] =
     str_contains($kt('ui/PhotoPage.kt'), 'api.previewUrl(entry.path, entry.modified)')
-    && substr_count($cards, 'previewUrl(') === 1
+    && substr_count($cards, 'previewUrl(') === 2
+    && preg_match('/private fun SharpPhoto\([^)]*\) \{\s+val context = LocalContext\.current\s+val url = remember\(entry\.path, entry\.modified\) \{ api\.previewUrl\(/', $cards) === 1
+    && substr_count($cards, 'SharpPhoto(api, entry, ') === 1
+    && str_contains($cards, 'if (sharp) SharpPhoto(api, entry, Modifier.fillMaxSize())')
+    && str_contains($kt('ui/PreviewSize.kt'), 'size == PreviewSize.LARGE && cardWidthPx > ORIGINAL_ABOVE_PX')
     && preg_match('/private fun PhotoFromOriginal\([^)]*\) \{\s+val context = LocalContext\.current\s+val url = remember\(entry\.path, entry\.modified\) \{ api\.previewUrl\(/', $cards) === 1
     && substr_count($cards, 'PhotoFromOriginal(api, entry, modifier)') === 1
     && str_contains($cards, 'PhotoThumbnails.fromOriginal(e).also { refused ->')
