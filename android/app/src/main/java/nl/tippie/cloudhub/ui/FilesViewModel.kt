@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import nl.tippie.cloudhub.data.Settings
 import nl.tippie.cloudhub.net.ApiError
 import nl.tippie.cloudhub.net.CloudHubApi
 import nl.tippie.cloudhub.net.FileEntry
@@ -75,7 +76,14 @@ data class FilesState(
     val signedOut: Boolean = false,
 ) {
     /** NATURAL is Name with numbers read as numbers: "File 2" before "File 10". */
-    enum class Sort { NAME, NATURAL, NEWEST, LARGEST }
+    enum class Sort {
+        NAME, NATURAL, NEWEST, LARGEST;
+
+        companion object {
+            /** A saved name back to its sort; anything unrecognised is Name, the default. */
+            fun of(name: String?): Sort = entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: NAME
+        }
+    }
 
     /**
      * What the grid should draw: search results when searching, else the folder.
@@ -83,21 +91,16 @@ data class FilesState(
      * Worked out once per state rather than on every read. The screen reads
      * it several times for each new state -- the grid, the empty-folder check,
      * the scroll restore -- and as a getter each read sorted the folder again.
+     *
+     * And sorted once per listing, not once per state: the folder is put in
+     * order when it or the sort changes, then filtered. Every selection, star
+     * and snackbar is a new state, and each one used to sort the whole folder
+     * again; typing into the filter sorted it once per letter.
      */
     val visible: List<FileEntry> by lazy {
-        val base = searchResults ?: entries.filter {
-            query.isBlank() || it.name.contains(query, ignoreCase = true)
-        }
-        base.sortedWith(
-            compareByDescending<FileEntry> { it.isDirectory }.thenComparator { a, b ->
-                when (sort) {
-                    Sort.NAME -> a.name.compareTo(b.name, ignoreCase = true)
-                    Sort.NATURAL -> NaturalOrder.compare(a.name, b.name)
-                    Sort.NEWEST -> b.modified.compareTo(a.modified)
-                    Sort.LARGEST -> b.size.compareTo(a.size)
-                }
-            }
-        )
+        val sorted = sortedOnce(searchResults ?: entries, sort)
+        if (searchResults != null || query.isBlank()) sorted
+        else sorted.filter { it.name.contains(query, ignoreCase = true) }
     }
 
     val canWrite get() = user?.canWrite == true
@@ -114,11 +117,74 @@ data class FilesState(
         hasVisible = visible.isNotEmpty(),
         filtering = filtering,
     )
+
+    companion object {
+        fun order(sort: Sort): Comparator<FileEntry> =
+            compareByDescending<FileEntry> { it.isDirectory }.thenComparator { a, b ->
+                when (sort) {
+                    Sort.NAME -> a.name.compareTo(b.name, ignoreCase = true)
+                    Sort.NATURAL -> NaturalOrder.compare(a.name, b.name)
+                    Sort.NEWEST -> b.modified.compareTo(a.modified)
+                    Sort.LARGEST -> b.size.compareTo(a.size)
+                }
+            }
+
+        /** The last listing put in order: the list it was made from, by identity, and the sort. */
+        private class Sorted(val source: List<FileEntry>, val sort: Sort, val result: List<FileEntry>)
+
+        @Volatile private var lastSorted: Sorted? = null
+
+        /**
+         * [source] in [sort]'s order, reusing the last answer for the same list.
+         *
+         * By identity, not equality: a state copied for anything else carries
+         * the very same list, and comparing two folders' worth of rows to find
+         * that out would cost what the sort does. One path once only -- the
+         * list is keyed by path, and a path shown twice would crash it.
+         */
+        internal fun sortedOnce(source: List<FileEntry>, sort: Sort): List<FileEntry> {
+            lastSorted?.let { if (it.source === source && it.sort == sort) return it.result }
+            val result = source.distinctBy { it.path }.sortedWith(order(sort))
+            lastSorted = Sorted(source, sort, result)
+            return result
+        }
+    }
 }
 
-class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
+/**
+ * Where the files screen keeps its sort and its grid-or-list between launches.
+ *
+ * An interface so the model can be built with nothing Android underneath it:
+ * the app hands it [SettingsViewMemory], a test an [InMemoryViewMemory].
+ */
+interface ViewMemory {
+    var sort: FilesState.Sort
+    var grid: Boolean
+}
 
-    private val _state = MutableStateFlow(FilesState())
+/** Kept in the app's preferences, as the web app keeps them in localStorage. */
+class SettingsViewMemory(private val settings: Settings) : ViewMemory {
+    override var sort: FilesState.Sort
+        get() = FilesState.Sort.of(settings.sortChoice)
+        set(value) { settings.sortChoice = value.name }
+    override var grid: Boolean
+        get() = settings.gridView
+        set(value) { settings.gridView = value }
+}
+
+/** Kept only as long as it exists: the default, and what the tests use. */
+class InMemoryViewMemory(
+    override var sort: FilesState.Sort = FilesState.Sort.NAME,
+    override var grid: Boolean = true,
+) : ViewMemory
+
+class FilesViewModel(
+    private val api: CloudHubApi,
+    private val memory: ViewMemory = InMemoryViewMemory(),
+) : ViewModel() {
+
+    // Opened the way it was left, rather than back at Name and the grid.
+    private val _state = MutableStateFlow(FilesState(sort = memory.sort, grid = memory.grid))
     val state: StateFlow<FilesState> = _state.asStateFlow()
 
     fun start() {
@@ -132,13 +198,35 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
                 .onSuccess { _state.update { s -> s.copy(user = it.user) } }
             open("/")
             loadFavorites()
+            // What the config says about thumbnails goes into every thumbnail
+            // URL from now on, and is kept for the next launch's first screen.
+            runCatching { api.config() }
         }
     }
+
+    /** The listing being fetched, so a newer one can cancel it before its answer lands. */
+    private var listJob: Job? = null
+
+    /**
+     * The folder asked for last: the one on screen, or the one on its way.
+     *
+     * [FilesState.path] changes only once a listing arrives -- the list's
+     * scroll memory depends on that -- so Retry and refresh ask for this
+     * instead. Going by the path, Retry after a folder failed to load
+     * reloaded the folder you had left, and a refresh during a slow load
+     * replaced the folder on its way with the previous one.
+     */
+    private var target: String = "/"
 
     fun open(path: String) {
         // Leaving for a folder -- a search result's, or any other -- ends the search.
         endSearch()
-        viewModelScope.launch {
+        target = path
+        // Two folders opened in quick succession raced, and the slower answer
+        // won: tap a folder, go back up, and the folder could land on screen
+        // after its parent. Only the last folder asked for may arrive.
+        listJob?.cancel()
+        listJob = viewModelScope.launch {
             // Entries are dropped when moving to a different folder so the
             // skeleton appears; a refresh of the same folder keeps them, and
             // keeps what is on screen.
@@ -151,7 +239,12 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
             }
             try {
                 val entries = api.list(path)
+                VideoThumbnails.forgetContributions()
+                PhotoThumbnails.forgetContributions()
                 _state.update { it.copy(path = path, entries = entries, load = LoadState.READY) }
+            } catch (e: CancellationException) {
+                // Replaced by a newer folder: that one says what is on screen.
+                throw e
             } catch (e: ApiError) {
                 // A folder can be renamed or deleted between visits. Falling
                 // back to the root beats an empty screen with no explanation.
@@ -159,13 +252,15 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
                     _state.update { it.copy(message = "That folder is no longer there") }
                     open("/")
                 } else if (e.isUnauthorized) {
-                    _state.update { it.copy(load = LoadState.FAILED, loadError = e.message, signedOut = true) }
+                    _state.update { it.copy(path = path, load = LoadState.FAILED, loadError = e.message, signedOut = true) }
                 } else {
-                    _state.update { it.copy(load = LoadState.FAILED, loadError = e.message) }
+                    // The failure is this folder's: its name above the error,
+                    // and Up and Back go from here, as they would had it loaded.
+                    _state.update { it.copy(path = path, load = LoadState.FAILED, loadError = e.message) }
                 }
             } catch (e: Exception) {
                 _state.update {
-                    it.copy(load = LoadState.FAILED, loadError = e.message ?: "Could not reach the server")
+                    it.copy(path = path, load = LoadState.FAILED, loadError = e.message ?: "Could not reach the server")
                 }
             }
         }
@@ -176,12 +271,12 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
      * rename, move and delete, and each of those can change a starred path.
      */
     fun refresh() {
-        open(_state.value.path)
+        open(target)
         loadFavorites()
     }
 
     /** After a failure: back to the skeleton, and try the same folder again. */
-    fun retry() = open(_state.value.path)
+    fun retry() = open(target)
 
     /** The search running now, so a newer one can cancel it before its answer lands. */
     private var searchJob: Job? = null
@@ -263,9 +358,20 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
 
     fun clearSelection() = _state.update { it.copy(selected = emptySet()) }
 
-    fun setSort(sort: FilesState.Sort) = _state.update { it.copy(sort = sort) }
+    /*
+     * Saved as they are chosen, here rather than by each control: the menu,
+     * the bar's toggle and the Settings switch all come through these, so
+     * none of them can change the view without it being remembered.
+     */
+    fun setSort(sort: FilesState.Sort) {
+        _state.update { it.copy(sort = sort) }
+        memory.sort = sort
+    }
 
-    fun setGrid(grid: Boolean) = _state.update { it.copy(grid = grid) }
+    fun setGrid(grid: Boolean) {
+        _state.update { it.copy(grid = grid) }
+        memory.grid = grid
+    }
 
     fun dismissMessage() = _state.update { it.copy(message = null) }
 
@@ -303,6 +409,8 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
                         favoritesLoad = LoadState.READY,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update {
                     it.copy(favoritesLoad = LoadState.FAILED, favoritesError = e.message ?: "Could not reach the server")
@@ -343,25 +451,26 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
 
     /* ---- actions -------------------------------------------------------- */
 
-    fun makeFolder(name: String) = act("Folder created") {
+    fun makeFolder(name: String) = act {
         api.makeFolder(joinPath(_state.value.path, name))
+        "Folder created"
     }
 
     fun rename(entry: FileEntry, newName: String) {
         // Confirming the prompt unchanged is not a rename, as in the web client.
         if (!isRename(entry.name, newName)) return
-        act(null) {
+        act {
             val result = api.rename(entry.path, joinPath(entry.path.substringBeforeLast('/', ""), newName))
             // The server picks a free name when the one asked for is taken, and
             // says so; a bare "Renamed" hid that the file now has another name.
-            object { val message = result.message.ifBlank { "Renamed" } }
+            result.message.ifBlank { "Renamed" }
         }
     }
 
-    fun delete(paths: List<String>) = act(null) {
+    fun delete(paths: List<String>) = act {
         var trashed = false
         for (path in paths) trashed = api.delete(path).trashed || trashed
-        object { val message = if (trashed) "Moved to trash" else "Deleted" }
+        if (trashed) "Moved to trash" else "Deleted"
     }
 
     fun move(paths: List<String>, destination: String) = relocate(paths, destination, moving = true)
@@ -381,21 +490,29 @@ class FilesViewModel(private val api: CloudHubApi) : ViewModel() {
                 }
                 _state.update { it.copy(message = note, selected = emptySet()) }
                 refresh()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(message = e.message) }
             }
         }
     }
 
-    private fun act(success: String?, block: suspend () -> Any) {
+    /**
+     * Run an action, then say how it went and show the folder as it is now.
+     *
+     * [block] returns what to say. It used to return an anonymous object
+     * whose message was found by reflection -- invisible to the compiler, and
+     * the kind of thing a shrinker renames away without a word.
+     */
+    private fun act(block: suspend () -> String?) {
         viewModelScope.launch {
             try {
-                val result = block()
-                val note = success ?: (result as? Any)?.let {
-                    runCatching { it.javaClass.getMethod("getMessage").invoke(it) as? String }.getOrNull()
-                }
+                val note = block()
                 _state.update { it.copy(message = note, selected = emptySet()) }
                 refresh()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: ApiError) {
                 _state.update { it.copy(message = e.message) }
             } catch (e: Exception) {

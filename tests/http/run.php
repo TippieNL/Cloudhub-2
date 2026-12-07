@@ -355,6 +355,52 @@ scenario('a thumbnail is upright and never a memory bomb', function () use ($cli
 });
 
 /*
+ * A photo this server cannot make a thumbnail of -- too large to decode here,
+ * or a format its GD cannot read -- had none anywhere: the gallery showed an
+ * icon while the photo opened fine. It now takes one from a client that could
+ * decode it, the way a video takes a frame. A photo the server can draw takes
+ * none, so no client can replace the server's picture of an ordinary photo.
+ */
+scenario('a photo too large to thumbnail here takes one from a client', function () use ($client, $scratch) {
+    if (!extension_loaded('gd') || !function_exists('imagewebp')) { check('GD with WebP is available', true); return; }
+    $put = function (string $name, string $bytes) use ($client, $scratch): void {
+        $init = $client->post('/api/uploads/init', ['targetPath' => $scratch, 'name' => $name, 'size' => strlen($bytes),
+            'uploadId' => 'given'.bin2hex(random_bytes(6)), 'conflict' => 'overwrite']);
+        $client->putChunk((string)($init->json['id'] ?? ''), 0, $bytes);
+        $client->post('/api/uploads/complete', ['id' => (string)($init->json['id'] ?? '')]);
+    };
+
+    // 9000x6000, one bit deep: 54 megapixels, a 108 MP phone photo's kind of
+    // over the limit, in a few kilobytes. The header is all that is read.
+    $chunk = fn(string $type, string $data): string => pack('N', strlen($data)).$type.$data.pack('N', crc32($type.$data));
+    $put('panorama.png', "\x89PNG\r\n\x1a\n".$chunk('IHDR', pack('NNCCCCC', 9000, 6000, 1, 0, 0, 0, 0))
+        .$chunk('IDAT', (string)gzcompress(str_repeat("\0".str_repeat("\0", 1125), 6000), 9)).$chunk('IEND', ''));
+    $path = $scratch.'/panorama.png';
+    $before = $client->get('/api/thumbnail', ['path' => $path]);
+    check('the server will not make it', $before->status === 422, $before->describe());
+
+    $im = imagecreatetruecolor(512, 341);
+    imagefill($im, 0, 0, imagecolorallocate($im, 0, 160, 0));
+    ob_start(); imagewebp($im, null, 80); $webp = (string)ob_get_clean();
+    $given = $client->post('/api/thumbnail/video', ['path' => $path, 'image' => base64_encode($webp)]);
+    check('a client may give it one', $given->status === 200 && ($given->json['stored'] ?? null) === true, $given->describe());
+
+    $after = $client->get('/api/thumbnail', ['path' => $path]);
+    $shown = $after->status === 200 ? @imagecreatefromstring($after->body) : false;
+    check('and that is its thumbnail from then on', $shown !== false && imagesx($shown) === 512 && imagesy($shown) === 341,
+        $shown ? imagesx($shown).'x'.imagesy($shown) : $after->describe());
+
+    $again = $client->post('/api/thumbnail/video', ['path' => $path, 'image' => base64_encode($webp)]);
+    check('the first one given is kept', $again->status === 200 && ($again->json['stored'] ?? null) === false, $again->describe());
+
+    $small = imagecreatetruecolor(64, 48);
+    ob_start(); imagepng($small); $png = (string)ob_get_clean();
+    $put('ordinary.png', $png);
+    $refused = $client->post('/api/thumbnail/video', ['path' => $scratch.'/ordinary.png', 'image' => base64_encode($webp)]);
+    check('a photo the server can draw takes no picture from a client', $refused->status === 400, $refused->describe());
+});
+
+/*
  * The web client asks with HEAD before it hands a download to the browser's
  * own download manager, so a missing file is reported instead of saved as a
  * "file" holding a JSON error -- and the HEAD must not read the file.
@@ -1572,6 +1618,307 @@ scenario('a favorite survives the trash, and not a purge', function () use ($cli
 scenario('the Favorites page is served', function () use ($client) {
     $page = $client->get('/favorites');
     check('the page loads', $page->status === 200 && str_contains($page->body, 'id="favorites-page"'), (string)$page->status);
+});
+
+/* ---- thumbnails kept beside the store ------------------------------------------ */
+
+/*
+ * Every photo has a small WebP of its own in a tree that mirrors the store --
+ * storage/.thumbnails/files/<the photo's path>.webp -- made as the photo
+ * arrives, moved, copied and removed with it, and made again when it goes
+ * missing. The photo itself is never written to.
+ */
+$thumbTree = $root.'/storage/.thumbnails/files';
+$thumbOf = fn(string $path): string => $thumbTree.$path.'.webp';
+$photo = function (int $w, int $h, int $tint = 0): string {
+    $im = imagecreatetruecolor($w, $h);
+    for ($x = 0; $x < $w; $x += 8) {
+        imagefilledrectangle($im, $x, 0, $x + 7, $h - 1,
+            imagecolorallocate($im, ($x * 255 / $w + $tint) % 256, 120, (255 - $x * 255 / $w) % 256));
+    }
+    ob_start(); imagejpeg($im, null, 90); return (string)ob_get_clean();
+};
+$photoPut = function (string $path, string $bytes, string $conflict = 'overwrite') use ($client): ?string {
+    $init = $client->post('/api/uploads/init', ['targetPath' => dirname($path), 'name' => basename($path),
+        'size' => strlen($bytes), 'uploadId' => 'pic'.bin2hex(random_bytes(6)), 'conflict' => $conflict]);
+    $id = (string)($init->json['id'] ?? '');
+    if ($id === '') return null;
+    $client->putChunk($id, 0, $bytes);
+    $done = $client->post('/api/uploads/complete', ['id' => $id]);
+    return $done->ok() ? (string)($done->json['path'] ?? '') : null;
+};
+// Made once the reply has gone, so it can land a moment after the reply does.
+$soon = function (callable $ready, float $seconds = 5.0): bool {
+    $until = microtime(true) + $seconds;
+    do {
+        clearstatcache();
+        if ($ready()) return true;
+        usleep(50_000);
+    } while (microtime(true) < $until);
+    return false;
+};
+$size = function ($response): ?array {
+    if ($response->status !== 200) return null;
+    $im = @imagecreatefromstring($response->body);
+    return $im ? [imagesx($im), imagesy($im)] : null;
+};
+$canThumb = extension_loaded('gd') && (gd_info()['WebP Support'] ?? false) && (gd_info()['JPEG Support'] ?? false);
+
+scenario('a new photo gets a thumbnail without anyone asking', function () use ($client, $scratch, $thumbOf, $photo, $photoPut, $soon, $size, $root, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    $client->post('/api/files/mkdir', ['path' => $scratch.'/pics']);
+    $bytes = $photo(1600, 1000);
+    $path = $photoPut($scratch.'/pics/sunset.jpg', $bytes);
+    check('the photo uploads', $path === $scratch.'/pics/sunset.jpg', (string)$path);
+
+    // Looked for on disk before any thumbnail is asked for, so this is the
+    // one the upload made and not one made on demand.
+    check('its thumbnail is kept at the mirrored path', $soon(fn() => is_file($thumbOf($scratch.'/pics/sunset.jpg'))),
+        $thumbOf($scratch.'/pics/sunset.jpg'));
+    $kept = (string)@file_get_contents($thumbOf($scratch.'/pics/sunset.jpg'));
+    check('as WebP', substr($kept, 0, 4) === 'RIFF' && substr($kept, 8, 4) === 'WEBP', bin2hex(substr($kept, 0, 12)));
+    $source = $root.'/storage/files'.$scratch.'/pics/sunset.jpg';
+    if (is_file($source)) {
+        check('stamped with the photo\'s own time, which is how it is known to be current',
+            filemtime($thumbOf($scratch.'/pics/sunset.jpg')) === filemtime($source));
+    }
+
+    $thumb = $client->get('/api/thumbnail', ['path' => $scratch.'/pics/sunset.jpg', 't' => 2]);
+    check('the route serves it', $thumb->status === 200 && str_contains((string)$thumb->header('Content-Type'), 'image/webp'),
+        $thumb->describe());
+    check('fitted into 512 pixels with its shape kept', $size($thumb) === [512, 320], json_encode($size($thumb)));
+    check('and it is the kept one, not a second decode', $thumb->body === $kept);
+    check('cached by the browser for good, since its URL changes with the photo',
+        str_contains((string)$thumb->header('Cache-Control'), 'immutable'), (string)$thumb->header('Cache-Control'));
+    $etag = (string)$thumb->header('ETag');
+    $again = $client->get('/api/thumbnail', ['path' => $scratch.'/pics/sunset.jpg', 't' => 2], ['If-None-Match: '.$etag]);
+    check('and asked again with its tag, answered with nothing', $etag !== '' && $again->status === 304, $again->describe());
+
+    $original = $client->get('/api/files/download', ['path' => $scratch.'/pics/sunset.jpg']);
+    check('the photo itself is untouched', $original->ok() && $original->body === $bytes,
+        strlen($original->body).' bytes, '.$original->describe());
+
+    // Replaced by a different picture: the old thumbnail is stale by its time
+    // and the new one is the new picture's.
+    $photoPut($scratch.'/pics/sunset.jpg', $photo(700, 700, 90));
+    $square = $client->get('/api/thumbnail', ['path' => $scratch.'/pics/sunset.jpg', 't' => 2]);
+    check('an overwritten photo gets a thumbnail of the new picture', $size($square) === [512, 512], json_encode($size($square)));
+});
+
+scenario('two photos with the same name keep their own thumbnails', function () use ($client, $scratch, $thumbOf, $photo, $photoPut, $soon, $size, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    $first = $photoPut($scratch.'/pics/twin.jpg', $photo(800, 600));
+    $second = $photoPut($scratch.'/pics/twin.jpg', $photo(600, 800), 'rename');
+    check('the second is kept beside the first under a free name',
+        $first === $scratch.'/pics/twin.jpg' && $second !== null && $second !== $first, (string)$second);
+    if ($second === null || $second === $first) return;
+
+    check('each has its own thumbnail', $soon(fn() => is_file($thumbOf($first)) && is_file($thumbOf($second))));
+    check('the first is the landscape one',
+        $size($client->get('/api/thumbnail', ['path' => $first])) === [512, 384]);
+    check('the second the portrait one',
+        $size($client->get('/api/thumbnail', ['path' => $second])) === [384, 512]);
+});
+
+scenario('a thumbnail follows its photo', function () use ($client, $scratch, $thumbOf, $photo, $photoPut, $soon, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    $photoPut($scratch.'/pics/walk.jpg', $photo(900, 600));
+    $soon(fn() => is_file($thumbOf($scratch.'/pics/walk.jpg')));
+
+    $client->post('/api/files/rename', ['oldPath' => $scratch.'/pics/walk.jpg', 'newPath' => $scratch.'/pics/stroll.jpg']);
+    clearstatcache();
+    check('a rename moves it', is_file($thumbOf($scratch.'/pics/stroll.jpg')) && !is_file($thumbOf($scratch.'/pics/walk.jpg')));
+
+    $client->post('/api/files/mkdir', ['path' => $scratch.'/pics/album']);
+    $client->post('/api/files/copy', ['paths' => [$scratch.'/pics/stroll.jpg'], 'destination' => $scratch.'/pics/album']);
+    clearstatcache();
+    check('a copy gets one without a decode', is_file($thumbOf($scratch.'/pics/album/stroll.jpg')));
+
+    $client->post('/api/files/move', ['paths' => [$scratch.'/pics/album'], 'destination' => $scratch]);
+    clearstatcache();
+    check('a folder moved takes its thumbnails along',
+        is_file($thumbOf($scratch.'/album/stroll.jpg')) && !is_dir(dirname($thumbOf($scratch.'/pics/album/stroll.jpg'))));
+
+    $gone = $client->delete('/api/files/delete', ['path' => $scratch.'/album/stroll.jpg']);
+    clearstatcache();
+    check('a delete removes it', !is_file($thumbOf($scratch.'/album/stroll.jpg')), $gone->describe());
+    $client->post('/api/trash/restore', ['id' => (string)($gone->json['id'] ?? '')]);
+    check('and a restore makes it again', $soon(fn() => is_file($thumbOf($scratch.'/album/stroll.jpg'))));
+});
+
+scenario('a missing or damaged thumbnail is made again', function () use ($client, $scratch, $thumbOf, $photo, $photoPut, $soon, $size, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    $photoPut($scratch.'/pics/lost.jpg', $photo(1000, 500));
+    $kept = $thumbOf($scratch.'/pics/lost.jpg');
+    $soon(fn() => is_file($kept));
+
+    @unlink($kept);
+    $back = $client->get('/api/thumbnail', ['path' => $scratch.'/pics/lost.jpg']);
+    clearstatcache();
+    check('a deleted thumbnail is made when it is next shown', $size($back) === [512, 256] && is_file($kept), $back->describe());
+
+    file_put_contents($kept, 'not a picture at all');
+    $mended = $client->get('/api/thumbnail', ['path' => $scratch.'/pics/lost.jpg']);
+    check('one written over is made again rather than served', $size($mended) !== null, $mended->describe());
+
+    // A file named like a photo that is not one: refused, and remembered so
+    // the next gallery is answered without trying again.
+    $client->post('/api/files/mkdir', ['path' => $scratch.'/pics/broken']);
+    $photoPut($scratch.'/pics/broken/garbled.jpg', str_repeat('this is not a jpeg ', 200));
+    $refused = $client->get('/api/thumbnail', ['path' => $scratch.'/pics/broken/garbled.jpg']);
+    check('a damaged photo is refused, not a server error', $refused->status === 415, $refused->describe());
+    check('and remembered', $soon(fn() => is_file($thumbOf($scratch.'/pics/broken/garbled.jpg').'.failed')));
+    check('the file is still listed and still downloads',
+        $client->get('/api/files/download', ['path' => $scratch.'/pics/broken/garbled.jpg'])->ok());
+
+    $outside = $client->get('/api/thumbnail', ['path' => $scratch.'/../../config/config.php']);
+    check('a path out of the store is refused', in_array($outside->status, [400, 403, 404], true), $outside->describe());
+});
+
+scenario('the scan gives every photo a thumbnail, once', function () use ($base, $client, $scratch, $root, $thumbTree, $thumbOf, $photo, $photoPut, $soon, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    // A photo that was in the store before thumbnails were kept: put there
+    // by hand, as an older build or a copy straight onto the disk would.
+    $folder = $root.'/storage/files'.$scratch.'/pics';
+    $planted = is_dir($folder) && file_put_contents($folder.'/from-before.jpg', $photo(640, 480)) !== false;
+    $photoPut($scratch.'/pics/forgotten.jpg', $photo(500, 500));
+    $soon(fn() => is_file($thumbOf($scratch.'/pics/forgotten.jpg')));
+    @unlink($thumbOf($scratch.'/pics/forgotten.jpg'));
+    // And one left behind by a photo that is gone.
+    @mkdir($thumbTree.$scratch.'/pics', 0775, true);
+    file_put_contents($thumbOf($scratch.'/pics/long-gone.jpg'), 'RIFF....WEBP');
+
+    $viewer = new Client($base);
+    $viewer->signIn('viewer', getenv('CLOUDHUB_VIEWER_PASS') ?: 'viewer-test-pass-123');
+    check('a viewer can read how far it got', $viewer->get('/api/thumbnails/scan')->ok());
+    $refused = $viewer->post('/api/thumbnails/scan', ['restart' => true]);
+    check('but cannot run it', $refused->status === 403, $refused->describe());
+
+    $run = function (bool $restart) use ($client): array {
+        $scan = $client->post('/api/thumbnails/scan', ['restart' => $restart])->json ?? [];
+        for ($i = 0; $i < 40 && !($scan['done'] ?? false); $i++) {
+            if ($scan['busy'] ?? false) usleep(500_000);
+            $scan = $client->post('/api/thumbnails/scan')->json ?? [];
+        }
+        return $scan;
+    };
+    $scan = $run(true);
+    check('it finishes', ($scan['done'] ?? false) === true, json_encode($scan));
+    check('having looked at everything it found', ($scan['processed'] ?? -1) === ($scan['found'] ?? -2), json_encode($scan));
+    check('and made the missing ones', ($scan['generated'] ?? 0) >= ($planted ? 2 : 1), json_encode($scan));
+    clearstatcache();
+    if ($planted) check('a photo from before has one now', is_file($thumbOf($scratch.'/pics/from-before.jpg')));
+    check('a photo that lost its thumbnail has it back', is_file($thumbOf($scratch.'/pics/forgotten.jpg')));
+    check('the damaged photo is counted, not retried forever', ($scan['failed'] ?? 0) >= 1, json_encode($scan));
+    check('a thumbnail with no photo is cleared away', !is_file($thumbOf($scratch.'/pics/long-gone.jpg')));
+
+    $read = $client->get('/api/thumbnails/scan');
+    check('the account stays readable', ($read->json['done'] ?? false) === true
+        && ($read->json['generated'] ?? -1) === ($scan['generated'] ?? -2), $read->describe());
+
+    $twice = $run(true);
+    check('a second scan makes nothing', ($twice['done'] ?? false) === true && ($twice['generated'] ?? -1) === 0,
+        json_encode($twice));
+    check('and finds every thumbnail current', ($twice['valid'] ?? 0) >= ($planted ? 2 : 1), json_encode($twice));
+
+    $config = $client->get('/api/files/config');
+    check('the server says it keeps thumbnails, and in which format',
+        ($config->json['thumbnailFormat'] ?? null) === 3 && ($config->json['thumbnailScanSeconds'] ?? 0) > 0,
+        json_encode(['thumbnailFormat' => $config->json['thumbnailFormat'] ?? null]));
+});
+
+/*
+ * Videos. Where the server has ffmpeg it makes their thumbnails itself, like
+ * a photo's, and makes them again when they are deleted; either way, every
+ * video's thumbnail is its own -- the Android app before 5.2 filed one video's
+ * picture as the frame of every video it showed, and its frames are refused.
+ */
+scenario('every video gets a thumbnail of its own, and gets it back when it is deleted', function () use ($client, $scratch, $thumbOf, $soon, $size, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    $config = $client->get('/api/files/config')->json ?? [];
+    $made = ($config['videoThumbnails'] ?? '') === 'server';
+    $ffmpeg = trim((string)@shell_exec('command -v ffmpeg 2>/dev/null'));
+    if (!$made) {
+        check('without ffmpeg the server says the clients make video frames', ($config['videoThumbnails'] ?? '') === 'clients',
+            json_encode($config['videoThumbnails'] ?? null));
+        return;
+    }
+    // The server found one; the test needs one on its own PATH to make videos.
+    if ($ffmpeg === '') { check('ffmpeg is on the PATH to make test videos with', true); return; }
+    $client->post('/api/files/mkdir', ['path' => $scratch.'/videos']);
+    $work = sys_get_temp_dir().'/cloudhub-videos-'.bin2hex(random_bytes(4));
+    mkdir($work);
+    $sources = ['bars.mp4' => 'testsrc=duration=2:size=640x360:rate=10',
+                'blue.mkv' => 'color=c=blue:duration=2:size=640x360:rate=10',
+                'tall.mov' => 'testsrc2=duration=2:size=360x640:rate=10'];
+    foreach ($sources as $name => $source) {
+        $p = proc_open([$ffmpeg, '-nostdin', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', $source, '-pix_fmt', 'yuv420p', $work.'/'.$name],
+            [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+        proc_close($p);
+        $bytes = (string)@file_get_contents($work.'/'.$name);
+        $init = $client->post('/api/uploads/init', ['targetPath' => $scratch.'/videos', 'name' => $name, 'size' => strlen($bytes),
+            'uploadId' => 'vid'.bin2hex(random_bytes(6)), 'conflict' => 'overwrite']);
+        $client->putChunk((string)($init->json['id'] ?? ''), 0, $bytes);
+        $client->post('/api/uploads/complete', ['id' => (string)($init->json['id'] ?? '')]);
+        @unlink($work.'/'.$name);
+    }
+    @rmdir($work);
+
+    $paths = array_map(fn($name) => $scratch.'/videos/'.$name, array_keys($sources));
+    check('an uploaded video gets its thumbnail without anyone asking',
+        $soon(fn() => count(array_filter($paths, fn($p) => is_file($thumbOf($p)))) === 3, 10.0));
+    $listing = $client->get('/api/files/list', ['path' => $scratch.'/videos'])->json ?? [];
+    check('and the listing says so, so no client decodes one',
+        count(array_filter($listing, fn($e) => !empty($e['hasThumbnail']))) === 3, json_encode(array_column($listing, 'hasThumbnail', 'name')));
+
+    $fetch = fn(string $p) => $client->get('/api/thumbnail', ['path' => $p, 't' => 3]);
+    $first = [];
+    foreach ($paths as $p) $first[$p] = $fetch($p);
+    check('each is served as WebP', count(array_filter($first, fn($r) => $r->status === 200
+        && str_contains((string)$r->header('Content-Type'), 'image/webp'))) === 3);
+    check('and each is a picture of its own video, not one picture for all',
+        count(array_unique(array_map(fn($r) => md5($r->body), $first))) === 3);
+    $blue = @imagecreatefromstring($first[$scratch.'/videos/blue.mkv']->body);
+    check('the blue one is blue', $blue !== false && (imagecolorat($blue, 100, 100) & 0xFF) > 180);
+    check('the portrait one is portrait', $size($first[$scratch.'/videos/tall.mov']) === [288, 512]);
+
+    // Deleted from the thumbnail folder by hand.
+    foreach ($paths as $p) @unlink($thumbOf($p));
+    $again = [];
+    foreach ($paths as $p) $again[$p] = $fetch($p);
+    check('deleted, each is made again when it is next shown, the same as before',
+        count(array_filter($paths, fn($p) => $again[$p]->status === 200 && $again[$p]->body === $first[$p]->body)) === 3);
+
+    foreach ($paths as $p) @unlink($thumbOf($p));
+    $scan = $client->post('/api/thumbnails/scan', ['restart' => true])->json ?? [];
+    for ($i = 0; $i < 40 && !($scan['done'] ?? false); $i++) {
+        if ($scan['busy'] ?? false) usleep(500_000);
+        $scan = $client->post('/api/thumbnails/scan')->json ?? [];
+    }
+    clearstatcache();
+    check('and deleted again, the scan makes them all', ($scan['done'] ?? false)
+        && count(array_filter($paths, fn($p) => is_file($thumbOf($p)) && md5_file($thumbOf($p)) === md5($first[$p]->body))) === 3,
+        json_encode($scan));
+});
+
+scenario('a video frame from the app before 5.2 is refused', function () use ($client, $scratch, $photo, $canThumb) {
+    if (!$canThumb) { check('GD with JPEG and WebP is available', true); return; }
+    $client->post('/api/files/mkdir', ['path' => $scratch.'/videos']);
+    // No decoder can read this, so its frame can only be one a client sends.
+    $bytes = random_bytes(20000);
+    $init = $client->post('/api/uploads/init', ['targetPath' => $scratch.'/videos', 'name' => 'unreadable.mp4', 'size' => strlen($bytes),
+        'uploadId' => 'vid'.bin2hex(random_bytes(6)), 'conflict' => 'overwrite']);
+    $client->putChunk((string)($init->json['id'] ?? ''), 0, $bytes);
+    $client->post('/api/uploads/complete', ['id' => (string)($init->json['id'] ?? '')]);
+    $frame = base64_encode($photo(320, 180));
+    $old = $client->post('/api/thumbnail/video', ['path' => $scratch.'/videos/unreadable.mp4', 'image' => $frame], [],
+        ['User-Agent: okhttp/4.12.0']);
+    check('from OkHttp\'s bare name, which is all the old app sent', $old->status === 403, $old->describe());
+    $new = $client->post('/api/thumbnail/video', ['path' => $scratch.'/videos/unreadable.mp4', 'image' => $frame], [],
+        ['User-Agent: CloudHub-Android/5.2']);
+    check('and kept from this app', $new->ok() && ($new->json['stored'] ?? false) === true, $new->describe());
+    $served = $client->get('/api/thumbnail', ['path' => $scratch.'/videos/unreadable.mp4']);
+    check('then served', $served->status === 200, $served->describe());
 });
 
 scenario('tidying the scratch folder', function () use ($client, $scratch) {

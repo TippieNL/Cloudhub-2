@@ -4,7 +4,7 @@ This project is a Node-free PHP 8.2+ migration of the supplied React/Express/Typ
 
 ## Install
 
-For Android/KSWEB video thumbnails, no FFmpeg installation is required; compatible videos are decoded by the browser.
+Video thumbnails need no FFmpeg: without it, the first browser or phone to show a video decodes a frame and sends it back. With FFmpeg installed (`apt install ffmpeg`, or `FFMPEG_PATH` in `.env`), the server makes every video's thumbnail itself, the way it does a photo's — see **Thumbnails**.
 
 1. Point the web server document root at `public/`, and route unknown paths to
    `public/index.php`. Apache needs `mod_rewrite`; for nginx, adapt
@@ -81,44 +81,293 @@ seek without downloading the whole file.
 
 ## Thumbnails
 
-Image thumbnails are generated on demand with GD, capped at 300px, encoded as
-WebP and cached under `storage/.thumbnails/images`. The cache key includes the
-source file's modification time, so replacing a file produces a new key and the
-stale entry is simply never read again.
+Every photo in the store has a thumbnail of its own: a WebP no larger than
+512 px on its longer side, made once by the server with GD and kept. Galleries
+— the web grid, the Android grid, the duplicate finder, the photo viewer's
+placeholder — only ever load thumbnails; the original is fetched only when a
+photo is opened, or by the Android app for a photo the server will not make a
+thumbnail of (see **Photos the server cannot thumbnail**).
 
-The server has no video decoder. A video's frame is decoded by the first
-browser that sees it and posted back to `POST /api/thumbnail/video`, after
-which it is served from the same cache as any image — so a video is decoded
-once for everyone, rather than re-fetched and re-decoded by every visitor on
-every load. Contributed frames are validated as real WebP/JPEG/PNG images,
-bounded to 256 KB and 1280px, and re-encoded to WebP before being stored.
+### Where they live
 
-`GET /api/files/list` reports `hasThumbnail` for each video, so the browser
-knows whether to fetch a cached frame or decode one, without having to ask and
-treat the failure as an answer. Requesting a video thumbnail that has not been
-generated yet returns `404`.
+`storage/.thumbnails/files` mirrors the store: the same folders and the same
+name, with `.webp` on the end.
 
-Thumbnail URLs carry the file's modification time and are therefore immutable,
-so they are served `Cache-Control: private,max-age=31536000,immutable` with an
-`ETag` for the reload case. Images use native `loading="lazy"` and declare
-intrinsic dimensions, and video frames are decoded through an
-`IntersectionObserver` two at a time.
+| Photo in the store        | Its thumbnail                                          |
+|---------------------------|--------------------------------------------------------|
+| `/Photos/2026/beach.jpg`  | `storage/.thumbnails/files/Photos/2026/beach.jpg.webp` |
+| `/Photos/2026/beach.png`  | `storage/.thumbnails/files/Photos/2026/beach.png.webp` |
+
+Appending the extension rather than replacing it keeps the mapping one to one,
+so two photos that differ only in extension never share a thumbnail. The
+mirror sits outside the store root, so it never shows up in a listing, a
+search, a quota or a WebDAV client. Paths are mapped with the same rules as
+every file route — a name with `..`, a NUL or a control character has no
+thumbnail path — and nothing outside the mirror is ever written or deleted.
+Originals are only read, never written.
+
+### When one is current
+
+A thumbnail carries its photo's modification time as its own (set before it
+is renamed into place), so checking one costs two stats and a 12-byte read. An
+edited or replaced photo has a new time, so its thumbnail is stale at once and
+is made again the next time it is shown. Two details keep that true:
+
+- File times are whole seconds, and a file written twice within one — a WebDAV
+  client creating it empty and then filling it, a photo replaced straight after
+  it arrived — keeps one time across both writes. So whenever the server writes
+  a file itself (an upload, a WebDAV `PUT`, a version restore) it also drops
+  that file's thumbnail there and then, waiting for one being made from the old
+  bytes at that moment rather than racing it. Thumbnail URLs carry the size
+  beside the time for the same reason. Only a file changed twice within one
+  second by something other than CloudHub can keep the first one's thumbnail
+  (see **Starting over**).
+- Before a thumbnail is served its WebP header is checked, and the length the
+  header declares against the file's, so one that a crash emptied or cut short
+  is made again rather than sent.
+
+A file that cannot be decoded — not really an image, damaged, or declaring
+more than 50 megapixels — gets a `.failed` marker beside where its thumbnail
+would be, stamped with the same time, and is answered `415` or `422` without
+being decoded again until the file changes. It still lists, and still opens
+and downloads. (The 50-megapixel cap is measured from the header:
+GD holds a decoded image at up to four bytes a pixel whatever the file's size,
+so a 285 KB PNG declaring 10000x10000 pixels took one request to 704 MB, and
+`memory_limit` does not see the system libgd's allocations.)
+
+### Photos the server cannot thumbnail
+
+Some photos the server cannot make a thumbnail of. Those over the 50-megapixel
+cap are refused: a phone's 50 MP mode can come out a hair over it (8160x6144),
+and 108 and 200 MP modes and panoramas are well over. So are formats its GD
+cannot read, which means AVIF on most Debian and Ubuntu builds, and files whose
+content is not what their name says, such as an iPhone HEIC saved as `.jpg`.
+The phone decodes all of these without trouble, so the viewer showed the photo
+while its tile in the grid showed a file icon for good.
+
+Since Android 5.4.1, such a tile draws the photo itself, decoded straight down
+to 512 px. It asks for the same URL as the viewer, through the same cache, so
+opening the photo in the next few minutes reads it from that cache rather than
+fetching it again.
+The picture is then offered back to the server, which keeps it as that photo's
+thumbnail, so the next phone and the web grid get an ordinary thumbnail. Only
+the first picture offered is kept, until the photo changes. Only photos the
+server cannot thumbnail itself take one: a client never replaces a thumbnail
+the server can make. The server says it accepts these with
+`"clientPhotoThumbnails": true` in `/api/files/config`, and the app offers
+nothing to a server that does not. Against an older server the tile is still
+drawn, but the photo is fetched again in each session that shows it, once the
+5-minute cache on previews runs out, so updating the server is what makes this
+a one-time cost.
+
+A thumbnail that failed for a reason that may pass, such as a timeout or a busy
+or restarting server (`408`, `429`, `502`–`504`), is asked for again twice,
+after 1.5 and 4 seconds. It used to stay an icon until the folder was opened
+again. That never leads to fetching the photo: several megabytes in place of a
+30 KB thumbnail would only make a poor connection worse. Nor does a `400` (a
+type the server makes no thumbnails of, such as SVG, which the app cannot draw
+either), `401`, `403` or `404`.
+
+Where a thumbnail is made but cannot be kept — no room, nowhere to write, or
+storage that will not set a file's time, which some Android storage refuses —
+the gallery is still answered with one made afresh rather than with an error,
+and the scan stops with the reason (see below).
+
+### When they are made
+
+- **On upload.** Every way a file arrives — chunked upload, multipart, WebDAV
+  `PUT`, version restore, trash restore — makes its thumbnail after the reply
+  has gone. The upload has already succeeded by then: a thumbnail that cannot
+  be made is logged (`[thumbnails] …` in the PHP error log) and nothing else.
+  Under php-fpm the reply is finished first (`fastcgi_finish_request`); under
+  mod_php or `php -S` the client is still connected, so only a handful are made
+  there in a couple of seconds and the rest when they are first shown.
+- **When first shown.** `GET /api/thumbnail` makes a missing, stale or damaged
+  one, keeps it and serves it. One lock per thumbnail means a gallery, a second
+  phone and the scan asking at once decode the photo once.
+- **By the scan**, for photos that were there before — see below. Videos are
+  made the same three ways where the server has FFmpeg (see **Formats**).
+
+Renaming, moving and copying carry thumbnails along — a copy is the same
+picture, so it gets its original's thumbnail without a decode. Deleting or
+trashing a photo removes its thumbnail; restoring it makes a new one. A folder
+renamed only in case on case-insensitive storage — a phone's shared storage —
+keeps its thumbnails: "Album" is "album" there, and they used to be cleared as
+though something else stood where they go.
+
+### Photos already in the store: the scan
+
+Photos uploaded before this version, or copied straight onto the disk, are
+found by a background scan that works in three phases:
+
+1. **walk** — lists every file in the store into a work list on disk;
+2. **make** — goes through the list, making each thumbnail that is missing,
+   stale or damaged and counting the ones already current;
+3. **sweep** — removes thumbnails and markers whose photo has gone, and the
+   300 px thumbnails of the old flat cache in `storage/.thumbnails/images`
+   (the video frames clients contributed to it are moved into the mirror).
+
+It runs in slices of about eight seconds, its place kept in
+`storage/.cache/thumbnail-scan.json`, so it needs no long-running process and
+no request runs long. Memory does not grow with the collection: the work list
+is read from disk, not held. One slice runs at a time; another caller is told
+the scan is busy. The slice holds the scan with an advisory lock where the
+filesystem has one; on Android's shared storage, which has none (`flock()`
+fails at once, every time), it holds it with a claim file instead, which lapses
+two minutes after its slice should have ended if that slice dies. Taking the
+missing lock for someone else's used to make every slice answer busy there, so
+the scan never ran and the app's **Check now** came to nothing. A photo whose
+thumbnail cannot be kept at all — no room, nowhere to write, or storage that
+will not set a file's time — stops the slice with the reason (`507`), which the
+app shows as "Stopped: … · tries again later"; it used to count every photo as
+unreadable, which blamed the photos for the server's storage. A finished scan
+stands for a day, and asking again within it costs nothing. Begun again, a scan makes nothing that is already current, so it
+is safe to run as often as you like.
+
+Three ways to run it:
+
+- **The Android app** keeps it going by itself, in the background, for accounts
+  that may write: on every start, through WorkManager, when there is a network
+  and the battery is not low. **Settings → Photo thumbnails** shows how far it
+  has got, and **Check now** checks every photo again — online, whatever the
+  battery. When another client's slice holds the scan (another phone, the
+  command line, or the app's own last request, which the server finishes after
+  the worker that sent it has stopped), the app waits it out and asks again
+  rather than taking "busy" for "done".
+- **The command line**, for a large library or a cron job:
+
+  ```bash
+  php tools/thumbnails.php            # carry on, or start, until it is done
+  php tools/thumbnails.php --restart  # check every photo again from the start
+  php tools/thumbnails.php --status   # print the last report
+  ```
+
+- **The API**, for other clients: `POST /api/thumbnails/scan` runs one slice
+  and returns the report (`{"restart": true}` begins again);
+  `GET /api/thumbnails/scan` reads it. Running a slice is a write (admins and
+  editors, CSRF-guarded); reading the report is open to any signed-in account.
+
+The report has `started`, `done`, `busy`, `phase`, `found`, `processed`,
+`generated`, `valid` (already current), `adopted` (video frames brought
+across), `failed`, `skipped` (videos with no frame yet, images this server's
+GD cannot read), `removed`, `startedAt`, `finishedAt` and `format`.
+`GET /api/files/config` publishes `thumbnailFormat` and
+`thumbnailScanSeconds`; a client that finds neither is talking to a server
+without the scan.
+
+### Formats
+
+JPEG, PNG, GIF, WebP and BMP, and AVIF where the server's GD reads it
+(`gd_info()`). JPEG thumbnails are turned by the photo's EXIF orientation, so a
+portrait phone photo stands upright in the grid as it does when opened, and
+transparent PNG and GIF thumbnails stay transparent. SVG and HEIC have no
+thumbnail — GD reads neither — and show their icon.
+
+**Videos, with FFmpeg on the server.** A video's thumbnail is a frame a little
+way in (8% of its length — past an opening fade, inside even a short clip),
+made here and kept in the same mirror: on upload, when first shown, and by the
+scan. So clearing the thumbnail folder brings videos back exactly as it brings
+photos back. `FFMPEG_PATH` in `.env` names the binary; empty looks on the PATH
+and in `/usr/bin` and `/usr/local/bin` (php-fpm workers often have no PATH);
+`off` turns it off. `GET /api/files/config` says which applies:
+`"videoThumbnails": "server"` or `"clients"`. Every container in the video list
+works — MP4, MOV, MKV, WebM, AVI, MPEG, TS, 3GP, OGV — including HEVC phone
+videos browsers cannot decode, and a portrait phone video comes out upright.
+FFmpeg is run with an argument list, never a shell; it may open local files
+only (`-protocol_whitelist file`) and real video containers only
+(`-format_whitelist`), so a "video" that is really an HLS playlist or a concat
+list naming other files — or other servers — is refused, not followed. It is
+stopped after 20 seconds, which is not held against the video (it is tried
+again); a video it cannot read is remembered like an unreadable photo.
+
+**Videos, without FFmpeg.** A video's frame is decoded by the first browser or
+phone that shows it and posted back to `POST /api/thumbnail/video` — so a
+video is decoded once for everyone, rather than re-fetched and re-decoded by
+every visitor on every load. Contributed frames are validated as real
+WebP/JPEG/PNG images, bounded to 256 KB and 1280px, and re-encoded to WebP
+before being stored. A client still sends one for a video the server's FFmpeg
+could not read. `GET /api/files/list` reports `hasThumbnail` for each video —
+true where a frame is kept, or the server will make one — so a client knows
+whether to fetch it or decode one itself, without having to ask and treat the
+failure as an answer. Requesting a video thumbnail that has not been
+generated, and cannot be made here, returns `404`.
+
+**Frames from the Android app before 5.2 are not trusted.** That app keyed the
+frames it decoded with a string that was the same for every video: the first
+frame it decoded was drawn on every video tile after it, and sent to the
+server as each one's thumbnail — so a folder of videos could all carry the
+same picture, and deleting the thumbnails only had the app send the same
+picture again. The server now refuses frames from it (it named itself only as
+`okhttp/…`; 5.2 sends `CloudHub-Android/5.2`), and the first scan after
+updating drops every video frame stored until then (`FRAMES_EPOCH` in
+`ThumbnailService`, recorded in `storage/.thumbnails/frames-epoch`) to be made
+again — by FFmpeg, or by the next client to show the video. The thumbnail
+format went to 3 with it, so browsers and phones fetch every thumbnail once
+more instead of showing a wrong frame they had cached for a year.
+
+### Caching
+
+Thumbnail URLs carry the photo's time and size and the thumbnail format
+(`&t=3`), so they are immutable: served
+`Cache-Control: private,max-age=31536000,immutable` with an `ETag` for the
+reload case. A new format — the size went from 300 to 512 px with this one — is
+a new URL, so a cache holding the old one for a year asks again. Images use
+native `loading="lazy"` and declare intrinsic dimensions, and video frames are
+decoded through an `IntersectionObserver` two at a time.
+
+The Android app draws thumbnails through an image loader of its own, with a
+disk cache of its own (`thumbnail_cache`: 2% of the phone's storage, between
+32 and 512 MB) beside the viewer's, and one memory cache shared between them —
+so opening a few full-size photos never pushes a folder's thumbnails out, and
+scrolling back through a large folder is served from the phone. **Clear** under
+Settings empties both.
 
 Read-only endpoints release the PHP session lock as soon as authorization has
 been decided. Without that, PHP's exclusive per-session file lock serialises
 every request in a gallery no matter how many workers are free — the single
 largest cost in loading a folder of images.
 
-Images whose header declares more than 50 megapixels get no thumbnail (`422`).
-GD holds a decoded image at up to four bytes a pixel whatever the file's size,
-so a 285 KB PNG declaring 10000x10000 pixels took one request to 704 MB — and
-`memory_limit` does not see the system libgd's allocations, so it is no guard.
-JPEG thumbnails are turned by the photo's EXIF orientation, so a portrait phone
-photo stands upright in the grid as it does when opened, and transparent PNG
-and GIF thumbnails stay transparent.
+### Starting over
 
-To clear the cache, delete `storage/.thumbnails/images`; it is rebuilt on
-demand.
+Delete `storage/.thumbnails/files` and `storage/.cache/thumbnail-scan.json`:
+every thumbnail is made again when it is next shown, or by the next scan —
+videos too, where the server has FFmpeg. Without it, a video's frame is sent
+again by the next browser or phone that shows it: each listing of a folder lets
+the app send its frames again, and a web page that decoded one earlier sends it
+again rather than waiting for a reload.
+
+### Testing it
+
+```bash
+php tests/phase50_thumbnails_test.php  # the service and the scan, on a throwaway store
+php tests/http/run.php                 # and over HTTP, against the database
+```
+
+The first needs no database. It makes thumbnails from every format, checks the
+mirror and the names, the edge cases (an unreadable file, a 400-megapixel
+header, a name the mirror cannot hold, a path out of the store, a photo
+replaced within one second, a WebDAV client's empty file filled a moment later,
+a thumbnail cut short), keeps them in step through
+rename, move, copy and delete, runs a scan of 250 photos in many short slices,
+runs it again to make nothing, and ends by checking that no original was
+changed by any of it. Where FFmpeg is installed it also makes videos in
+several containers and checks each gets a frame of its own (the blue test clip's
+thumbnail is blue), that frames deleted by hand are made again by the scan,
+that a playlist or file list dressed as a video is not followed, that an FFmpeg
+that hangs is stopped without blaming the video, and that the frames stored
+before `FRAMES_EPOCH` are dropped once. The second does the same through the
+real routes: an uploaded photo's thumbnail is on disk before anyone asks for
+it, at 512 px and the photo's shape, and the photo downloads byte for byte as
+it was sent; three uploaded videos get three different thumbnails, made again
+when deleted; and a frame sent as the Android app before 5.2 is refused.
+
+By hand, on a server that already holds photos: open **Settings → Photo
+thumbnails** in the app (or run `php tools/thumbnails.php`) and watch it count
+through them; `storage/.thumbnails/files` fills with the same folders as the
+store. Upload a photo and its `.webp` appears beside the others within a
+second. Rename it, and the thumbnail is renamed with it; delete one under
+`storage/.thumbnails/files` and scroll back to it — it is made again. Open a
+photo and the full original loads over the thumbnail.
 
 ## Subtitles
 
@@ -207,7 +456,8 @@ they have caught real reverts. The database-schema checks read
 The second asserts the application *works*. It starts its own server, signs in,
 and makes real requests — sign-in and CSRF rejection, a chunked upload and a
 byte-range fetch, share links created, reused and revoked, versions kept and
-restored, trash and restore, and a viewer being refused a write. This one does
+restored, trash and restore, a viewer being refused a write, and photo
+thumbnails kept in step with their photos. This one does
 need a migrated database and an admin account, which the workflow sets up.
 
 The third does the same for two-step verification (see **Two-step verification
@@ -496,6 +746,28 @@ it.
 CloudHub is a PHP server, so the app is a **client**: it asks for your server's
 address on first launch and remembers it. One APK works for any deployment.
 
+### The server address
+
+Type it as you would in a browser: `files.example.com`, `192.168.1.10:8080`,
+or with `https://` or `http://` in front. An address typed without a scheme is
+tried over https first. If https finds nothing there that speaks it, and the
+address is on a private network, it is tried again over plain http. That means
+a home server on the LAN or reached over a VPN or Tailscale: `10.x`, `172.16–31.x`,
+`192.168.x`, Tailscale's `100.64–127.x`, IPv6 ULA, `localhost`, a name with no
+dot, and `.local`, `.lan`, `.home.arpa`, `.internal` and `.ts.net` names. Over
+Tailscale the connection is encrypted by the tunnel anyway.
+
+A public address is never tried over http unless you type `http://` yourself,
+since your password would then cross the internet unencrypted. Instead the
+error says to type `http://` in front, and what that costs. Nor does a
+certificate question or a timeout ever lead to http. Before 5.4.1 a bare
+`100.101.102.103:8080` for a plain-http server failed with "Unable to parse TLS
+packet header". Other failures are now in words too: no server by that name,
+no answer in time, nothing on that port, a certificate made out to another
+name. Something that answers but is not a CloudHub, such as another web
+server's page or another program's JSON, is no longer taken for one: a CloudHub
+answers with its CSRF token, or refuses in its own error format.
+
 ### Why native rather than a WebView
 
 The first Android build wrapped the web app in a WebView. That works, but a
@@ -549,11 +821,53 @@ arrive without a stagger, and nothing drifts. Placeholders are hidden from
 screen readers — TalkBack hears "Loading this folder" once instead of a dozen
 empty cards read as content.
 
+**What that used to cost.** Every thumbnail ran a shimmer clock of its own and
+read it while composing, so each one was rebuilt every frame — and went on
+being rebuilt after its picture had arrived, for as long as it stayed on
+screen. Since 5.4 one clock serves the whole screen. It runs only while
+something is actually loading, and it is read while drawing, so the sweep
+repaints without rebuilding a card. The opening stagger is read the same way,
+where it used to rebuild the whole list on every frame of it. Cards are now
+keyed by path: the re-flow promised above needs that, and without it filtering
+changed what each position showed rather than moving anything. A path the
+server lists twice is shown once, since a key used twice would crash the grid.
+A folder is sorted once, not again for every selection, snackbar and keystroke
+in the filter box.
+
 **An empty folder and a failed one are no longer the same screen.** A listing
 that fails now says so and offers **Retry**; it used to flash the error through
 a snackbar that cleared itself and then report "This folder is empty" about
 files it had never managed to ask for. "Nothing matched" is likewise its own
 state, distinct from a folder that really has nothing in it.
+
+**The folder you opened last is the one you see.** Opening a folder while
+another was still loading let the two answers race, and whichever came back
+last was shown, so a slow folder could replace the one you had already moved
+on to. A folder that failed also left the previous folder's path behind, so
+**Retry** and **Refresh** asked for the folder *before* the one that failed.
+Each load now replaces the one in flight. The failed folder is the one named,
+and Retry and Refresh ask for it.
+
+**A delete from the browser asks first.** The photo viewer always did. A file's
+menu and the selection bar sent a folder, and everything in it, to the trash
+on one tap. Both now say what is going ("Delete Holiday?", "Delete 12
+items?"). **Empty** in the trash is the one delete that cannot be undone, and
+it now asks as well.
+
+**Every photo gets a picture.** A photo the server will not make a thumbnail
+of — over its 50-megapixel cap, or in a format its GD cannot read — showed a
+file icon in the grid while the viewer opened it fine. Since 5.4.1 its tile is
+drawn from the photo itself, and a thumbnail that failed for a reason that may
+pass is asked for again before the icon is drawn. See **Photos the server
+cannot thumbnail** under Thumbnails.
+
+**A PDF opens.** A file with no viewer in the app (a PDF, a text file, a
+document) is handed to an app on the phone that has one. Before 5.4 that app was
+handed the file's address on the server, which nothing but this app can open:
+every request needs this app's session, and a server with its own certificate
+is trusted by this app alone. So a PDF opened a browser at a sign-in error. Now
+the file is fetched first, with "Opening…" while it comes, and offered
+read-only through the app's `FileProvider`, the same way a shared photo is.
 
 The file menu also shows **Properties** — type, size, when it changed and where
 it lives, all from the listing the app already has.
@@ -610,32 +924,52 @@ verification turned on from another device — returns to this screen with
 
 ### Two-step verification
 
-For an account with SMS two-step verification (see **Two-step verification
-(SMS)**) a right password turns the card into the code step: the code is texted
-as it opens, the number pad comes up, and the sixth digit checks it — **Verify**
-is there for anyone who expects a button. **Send a new code** counts down the
+The app signs in to an account with two-step verification whichever way its
+server sends codes: by **email** (the email-only server, Cloudhub-web), by
+**text message** (this server, see **Two-step verification (SMS)**), or either,
+per account, on a server that does both. Since 5.3 it reads all three kinds of
+answer into one picture (`net/Models.kt`), so every screen names the right
+thing: the masked address (`k•••@example.com`) or the number's last digits,
+"the code from the email" or "from the text message". Up to 5.2 the app spoke
+only of texts, and against an email server it said "texted code" and could not
+turn email codes on from Settings.
+
+A right password turns the card into the code step: the code is sent as it
+opens, the number pad comes up, and the sixth digit checks it — **Verify** is
+there for anyone who expects a button. **Send a new code** counts down the
 server's wait; **Use a recovery code instead** takes one of the saved codes;
 Back, or **Back to sign in**, returns to the password and makes the code that
 was sent stop working. A wrong code shakes the card, empties the field and says
 how many tries are left; a sign-in that waited too long (15 minutes) goes back
-to the password. If the app is closed while the code is fetched from the
-messages app, it reopens on the code step, with the code already sent still
-good. Nothing is signed in until the server has checked the code.
+to the password. If the app is closed while the code is being fetched from
+the mail or messages app, it reopens on the code step, with the code already
+sent still good. When the server cannot send a code — no mail server, or an
+account turned on for texts on a server that now only emails — the step asks
+for a recovery code and says why. Nothing is signed in until the server has
+checked the code.
 
-**Settings** → **Two-step verification** shows whether it is on, and turns it
-on, changes the number, makes new recovery codes and turns it off — each with
-the current password and a texted code, the same as the web app's **Security**
-panel. New recovery codes are shown once, numbered, with **Copy** (marked
-sensitive, so Android 13 and later keep them out of clipboard previews) and
-**Share** (to a password manager or a note); leaving without saving them asks
-first. **No access to your phone?** answers the current phone with a recovery
-code.
+**Settings** → **Two-step verification** shows whether it is on and how codes
+come, and offers what the server can do: **Turn on** (by email, by text, or
+both to choose from), **Change email address** or **Change number**, **Use
+email instead** or **Use text messages instead** on a server that does both,
+**Add email address** for an account on with nowhere to send codes, **New
+recovery codes** and **Turn off** — each with the current password and a code,
+the same as the web app's **Security** panel. New recovery codes are shown
+once, numbered, with **Copy** (marked sensitive, so Android 13 and later keep
+them out of clipboard previews) and **Share** (to a password manager or a
+note); leaving without saving them asks first. **No access to your email?**
+(or phone) answers the current address with a recovery code.
 
-The app does not read the text message itself. Where the phone offers it, the
-keyboard's suggestion of the newest code or the messages app's **Copy code**
-fills the field; otherwise it is typed. Reading the message directly would need
-Google Play services (the SMS Retriever API), which a self-hosted app should
-not depend on.
+The app reads neither the email nor the text message. The keyboard's or the
+mail app's suggestion of the newest code fills the field where the phone
+offers it; otherwise it is typed. Reading messages directly would need
+permissions, or Google Play services (the SMS Retriever API), that a
+self-hosted app should not depend on.
+
+`TwoFactorEmailIntegrationTest` proves the email calls against a running email
+server: point Cloudhub-web at its stand-in SMTP server
+(`tests/http/smtp_sink.php`) and set `CLOUDHUB_TEST_EMAIL_2FA_URL` and
+`CLOUDHUB_TEST_MAIL_SINK` (the sink's `received.jsonl`); without them it skips.
 
 ### Settings and Storage
 
@@ -672,14 +1006,20 @@ its extension is compared first, so "photo.jpg" stays ahead of "photo 2.jpg",
 hyphen sort before the dot and the underscore after it. Names that read the
 same are settled the same way every time: fewer leading zeros first ("File 1"
 before "File 01"), then upper case before lower. Name, Newest and Largest are
-unchanged. Like them, the choice holds while the app runs — through rotation and
-from folder to folder — and starts again at Name after a restart; only grid or
-list is remembered longer. The web app has no separate option because it needs
-none: its Name sort already compares numbers this way.
+unchanged. The web app has no separate option because it needs none: its Name
+sort already compares numbers this way.
+
+**The sort is remembered**, whichever it is, and so is grid or list: the app
+opens the way it was left, as the web app does with its localStorage. Both are
+saved the moment they are chosen — from the menu, the toggle on the bar or the
+switch in Settings — and read back when the app starts; a saved sort this build
+does not know opens at Name. The grid switch in Settings used to be saved and
+never read, so every launch opened in the grid whatever it said; it now decides,
+and it and the bar's toggle are one setting.
 
 **Settings** covers what previously needed a reinstall: the account and its
 role, changing your own password, the server address and how to change it,
-storage and the duplicate finder, the theme (system, light or dark — the app
+storage, the duplicate finder and photo thumbnails, the theme (system, light or dark — the app
 used to follow the phone with no override), whether folders open as a grid or a
 list, how many videos have a saved position and a way to forget them, the
 thumbnail and video caches with a way to clear each, how many uploads are still
@@ -703,10 +1043,30 @@ theme forced in Settings cannot reach that first window — the system draws it
 before the app has run — so a forced theme still opens on the phone's colour
 for a moment.
 
+**Photo thumbnails** says how far the server has got making a thumbnail for
+every photo already in the store — "Preparing · 1,200 of 5,000", then "All
+5,000 ready" — while the app keeps that going in the background (see
+**Thumbnails**); **Check now** checks every photo again. It is there for
+accounts that may write, since running the scan is a write; everyone else's
+thumbnails are made as their photos are first shown. A check asked for with no
+connection says "Waiting for a connection…" until it can start; one the server
+refused says why ("Stopped: … · tries again later") and is tried again by
+itself; and against a server from before the scan there is nothing to press.
+
 **Clear** under the thumbnail cache now empties the cache the app actually
 draws from. It used to build a new image loader to clear, which emptied that
 loader's own memory cache — empty by definition — and left every thumbnail on
 screen in memory.
+
+Since 5.4 the cache sizes and the upload count are measured off the main
+thread, and show "…" for the moment that takes. Settings used to walk both
+cache folders while drawing itself, and walk them again on every redraw. That
+meant every tick of the thumbnail scan above, so a cache of thousands of files
+stalled the screen it was on. Clearing a cache moved off the main thread too.
+
+Signing out forgets the session the app holds in memory, not only the saved
+copy. Before 5.4 the old session went on being sent until the app was closed,
+and was written back to disk with the next cookie the server set.
 
 ### The photo viewer
 
@@ -795,11 +1155,18 @@ press.
 The screen stays awake while a video is playing and stops doing so the moment
 you leave, and the player ducks and pauses for calls and other apps.
 
+Putting the app away (Home, or switching to another app) pauses a video and
+writes down exactly where it got to, besides the save every five seconds while
+it plays. Before 5.4 it played on, sound and network included, from a phone in
+a pocket. Audio plays on: that is listening, and needs no screen.
+
 Reopen a video you did not finish and it offers to carry on where you stopped,
 with **Start over** in the snackbar if you would rather not. Positions inside
 the first or last few seconds are not offered — resuming a film ten seconds
 from the end is worse than starting it — a finished video is forgotten, and the
-remembered set is capped so preferences cannot grow without limit.
+remembered set is capped so preferences cannot grow without limit. When the
+cap is reached, the video that goes is the one watched longest ago. Before 5.4
+it was the one *first* watched, even if you had been watching it last night.
 
 ### Going back
 
@@ -870,6 +1237,29 @@ screen's own key, and the file list remembers a position **per folder** — so
 walking up out of a subfolder lands where you were in the parent rather than at
 its top. The memory is bounded at 32 folders, dropped oldest-first, since the
 folder you just left is the one you are most likely to return to.
+
+That memory did not, in the end, survive walking back up: the parent still came
+back at its top. Three things undid it. The memory lived inside the list, which
+is taken down whenever the loading placeholders replace it — any folder slower
+than the skeleton's 120 ms delay — so a slow subfolder wiped every remembered
+place. One scroll state was shared by every folder, and opening a folder
+empties the list before the next one arrives; a lazy list measured with nothing
+in it resets to the top, and the recorder wrote that down as the place you had
+just left. And the effects read the folder they were started with rather than
+the one on screen.
+
+Now the memory sits above the placeholders, and every arrival — a folder opened
+or returned to, the grid switched to the list, a search shown or ended — gets
+its own scroll state **created at the remembered place**, so the first frame is
+already right: nothing is restored after the fact, nothing jumps, and the list
+is never laid out empty. Opening a folder also notes which one and how far down
+the screen it sat, so coming back puts it under your finger again, found **by
+name**: a file added above, a different sort, or the filter you found it
+through cleared on the way back does not land you on a neighbour. The top
+bar's tucked-away state is part of the place, since the list moves with the
+bar; a folder never visited opens at the top with the bar shown, and a list too
+short to scroll always gets its bar back. Ending an All folders search puts the
+folder back where it was, too.
 
 A screen that has been *closed*, though, is finished with, and its state is
 dropped: kept, it would outrank the arguments the screen is next opened with.
@@ -969,6 +1359,16 @@ Everything joins the same upload queue. Because the bytes are copied on enqueue
 free while it is staged, so the space is checked before the copy starts and a
 full phone is told plainly rather than failing part-way through.
 
+A photo or clip taken from the app is the exception. The camera wrote it into
+the app's own storage already, so since 5.4 it is moved into the queue rather
+than copied: it needs no room twice over, and it is gone once it has uploaded.
+Before, the upload deleted only its copy, so every capture ever taken from the
+app stayed behind in the cache.
+
+Files shared to the app are queued once. Before 5.4, reopening the app from
+Recents queued the same files again, as did Android rebuilding the app after
+reclaiming its memory. Both replay the share that started it.
+
 ### Watching an upload
 
 Queueing files used to end in a toast — "3 files queued" — and then silence
@@ -997,12 +1397,19 @@ service type on top, to buy expedited scheduling this app does not need. If you
 refuse the notification permission you lose the notification and nothing else —
 the in-app bar and the uploads themselves are unaffected.
 
+Since 5.4, progress is reported a few times a second at most, and always at a
+file's last chunk. On a fast network a chunk lands every few dozen
+milliseconds. Each report was a database write, a notification (which Android
+drops past a few a second anyway) and a re-read of the queue, and the bar did
+that re-read on the main thread. It now reads off the main thread.
+
 **A refused upload no longer vanishes.** When the server rejects a file for
 good — over quota, too large, not allowed — retrying cannot help, so the item
 was dropped and its staged bytes deleted. Silently: you saw "1 file queued", the
 file never arrived, and there was no error anywhere to explain it. Refusals are
 now kept with the server's own wording, listed under the queue, and dismissed
-when you have read them.
+when you have read them. Until 5.4, **Dismiss** cleared them from the queue but
+left the banner up until the next upload moved.
 
 ### An upload no longer takes the whole line
 
@@ -1032,6 +1439,10 @@ round trips and nothing else. The decision is taken again for every chunk, so
 opening a video part-way through an upload is noticed, and the idle chunk is
 2 MB rather than the server's 8 so that it is noticed within seconds rather
 than within a minute.
+
+"On screen" means on screen. Before 5.4, a viewer left open when the app went
+into the background still counted as watching, so an upload carried on at the
+slow pace with nobody looking until the app was opened again.
 
 On the server, a chunk upload no longer holds the **session lock**. PHP's files
 session handler holds an exclusive lock on the session file for the whole
@@ -1250,8 +1661,14 @@ with no emulator:
 
 Those tests sign in and exercise the chunked upload — including interrupting
 one and resuming it from the server's offset — plus download, rename, move,
-copy, search, trash and restore, and share create and revoke. Without
-`CLOUDHUB_TEST_URL` they skip, so an ordinary build stays green.
+copy, search, trash and restore, share create and revoke, a photo's thumbnail
+(a 512 px WebP, served cacheable for good, the photo untouched), a photo over
+the server's cap taking the picture the app drew (and a photo the server can
+thumbnail refusing one), and the thumbnail scan run to done twice, the second
+time making nothing. Without `CLOUDHUB_TEST_URL` they skip, so an ordinary build
+stays green. The setup screen's search for a server runs without one, against
+a plain-http server on a local socket: found from its bare address, and a
+plain-http server that is not a CloudHub not taken for one.
 
 Two-step verification has live tests of its own, against a server that writes
 its text messages to the development outbox rather than sending them:
@@ -1292,6 +1709,30 @@ signed with a different key is refused as an update ("App not installed"); it
 installs only after the old app is uninstalled, which clears what the app keeps
 on the phone — the server address, the remembered username, saved video
 positions, queued uploads — and nothing on the server.
+
+Which key signed what, by certificate SHA-256 (`apksigner verify --print-certs`):
+
+| APKs | Certificate |
+|---|---|
+| 4.5 – 5.2 | `a08484d6…96511130` |
+| 4.8 of PR #9 (two-step codes by email, built from 4.7) | `ac0ba564…bc7c7ca6` |
+| 5.3 | `36844370…0e34c905` |
+| 5.4, 5.4.1 | `f5236cfd…5d3d3e6a` |
+
+No earlier key was available where 5.3 was built, nor where 5.4 was, so each
+installs only after the app on the phone is uninstalled. 5.4.1 is signed with
+5.4's key, so it installs over 5.4 as an update and keeps what the app holds on
+the phone. Keep that `keystore.jks` and `keystore.properties`, and put them back
+in `android/` before building the next version, so that it installs as an
+update too.
+
+An APK already built can be moved onto a key you kept instead. Signing it again
+replaces the signature it has:
+
+    apksigner sign --ks keystore.jks --ks-key-alias cloudhub \
+        --out CloudHub-5.4-update.apk CloudHub-5.4.apk
+
+With 5.3's keystore, that gives a 5.4 that installs over 5.3 as an update.
 
 ## Working offline
 

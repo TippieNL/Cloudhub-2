@@ -2,6 +2,7 @@ package nl.tippie.cloudhub.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -14,15 +15,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.tippie.cloudhub.data.ServerAddress
-import nl.tippie.cloudhub.net.ApiError
 import nl.tippie.cloudhub.net.CloudHubApi
+import nl.tippie.cloudhub.net.ServerProbe
 import nl.tippie.cloudhub.net.UntrustedCertificate
 
 /**
  * First run: where is the server?
  *
  * The address is checked before it is accepted, because a typo otherwise shows
- * up much later as a blank screen with no explanation.
+ * up much later as a blank screen with no explanation. [ServerProbe] does the
+ * checking: https first, plain http for a private address typed without a
+ * scheme where https found nothing, and a failure put in words.
  */
 @Composable
 fun SetupScreen(
@@ -38,30 +41,30 @@ fun SetupScreen(
     val scope = rememberCoroutineScope()
 
     fun attempt() {
-        val url = ServerAddress.normalise(input)
-        if (url == null) { error = "Enter a server address."; return }
+        if (busy) return
+        if (ServerAddress.normalise(input) == null) { error = "Enter a server address."; return }
         busy = true; error = null
         scope.launch {
             val previous = api.baseUrl
-            api.baseUrl = url
+            var found: String? = null
             try {
                 // /api/auth/status answers without a session and returns JSON,
                 // so a captive portal or an unrelated web server is not
                 // mistaken for a CloudHub.
-                withContext(Dispatchers.IO) { api.status() }
-                onReady(url)
-            } catch (e: ApiError) {
-                // Any structured reply means we reached a CloudHub.
-                onReady(url)
-            } catch (e: Exception) {
-                api.baseUrl = previous
-                val untrusted = generateSequence(e as Throwable?) { it.cause }
-                    .filterIsInstance<UntrustedCertificate>().firstOrNull()
-                if (untrusted != null) certificate = untrusted
-                else error = e.message ?: "Could not reach that server."
+                val result = ServerProbe.find(input) { url ->
+                    api.baseUrl = url
+                    withContext(Dispatchers.IO) { api.status() }
+                }
+                when (result) {
+                    is ServerProbe.Result.Found -> found = result.url
+                    is ServerProbe.Result.Untrusted -> certificate = result.certificate
+                    is ServerProbe.Result.Failed -> error = result.message
+                }
             } finally {
+                api.baseUrl = found ?: previous
                 busy = false
             }
+            found?.let(onReady)
         }
     }
 
@@ -93,6 +96,8 @@ fun SetupScreen(
             singleLine = true,
             enabled = !busy,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+            // The keyboard offered Go, and Go did nothing.
+            keyboardActions = KeyboardActions(onGo = { attempt() }),
             modifier = Modifier.fillMaxWidth(),
         )
         error?.let {

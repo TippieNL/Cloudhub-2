@@ -92,7 +92,7 @@ class CodeStepTest {
         assertFalse(CodeStep(sending = true).canResend(0))
         assertFalse(CodeStep(verifying = true).canResend(0))
         assertFalse(CodeStep(recovery = true).canResend(0))
-        assertFalse(CodeStep(smsAvailable = false).canResend(0))
+        assertFalse(CodeStep(canSend = false).canResend(0))
     }
 
     @Test
@@ -393,8 +393,8 @@ private class FakeTwoFactor : TwoFactorCalls {
     var resend: suspend () -> TwoFactorStage = { TwoFactorStage(action = "phone", stage = "new", phoneEnding = "12", sent = true, resendIn = 60) }
 
     override suspend fun overview(): TwoFactorOverview { overviews++; return overview }
-    override suspend fun start(action: String, password: String, phone: String?, useRecoveryCode: Boolean): TwoFactorStage {
-        started += listOf(action, password, phone, useRecoveryCode); return start.invoke()
+    override suspend fun start(action: String, password: String, destination: String?, useRecoveryCode: Boolean): TwoFactorStage {
+        started += listOf(action, password, destination, useRecoveryCode); return start.invoke()
     }
     override suspend fun resend(): TwoFactorStage { resends++; return resend.invoke() }
     override suspend fun confirm(code: String): TwoFactorStage { confirmed += code; return confirm.invoke(code) }
@@ -431,7 +431,7 @@ class TwoFactorSettingsTest {
         val fake = FakeTwoFactor()
         val model = opened(fake)
 
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.submitStart("pw-123456789012", " +31 6 12345612 ")
         dispatcher.scheduler.advanceUntilIdle()
         assertEquals(listOf<Any?>("phone", "pw-123456789012", "+31 6 12345612", false), fake.started.single())
@@ -456,7 +456,7 @@ class TwoFactorSettingsTest {
     fun `a number and a password are asked for before anything is sent`() = runTest(dispatcher) {
         val fake = FakeTwoFactor()
         val model = opened(fake)
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
 
         model.submitStart("pw-123456789012", "  ")
         assertTrue(model.state.value.message!!.isError)
@@ -520,7 +520,7 @@ class TwoFactorSettingsTest {
         val fake = FakeTwoFactor()
         fake.confirm = { throw ApiError(422, "TWO_FACTOR_CODE_INVALID", "That code is not right. 4 attempts left.") }
         val model = opened(fake)
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.submitStart("pw-123456789012", "+31612345612")
         dispatcher.scheduler.advanceUntilIdle()
 
@@ -536,7 +536,7 @@ class TwoFactorSettingsTest {
         val fake = FakeTwoFactor()
         fake.confirm = { throw ApiError(409, "TWO_FACTOR_NO_PENDING_CHANGE", "That change has timed out or was replaced. Start again.") }
         val model = opened(fake)
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.submitStart("pw-123456789012", "+31612345612")
         dispatcher.scheduler.advanceUntilIdle()
 
@@ -554,7 +554,7 @@ class TwoFactorSettingsTest {
                 error = StageProblem("SMS_UNAVAILABLE", "The text message could not be sent just now.", 60))
         }
         val model = opened(fake)
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.submitStart("pw-123456789012", "+31612345612")
         dispatcher.scheduler.advanceUntilIdle()
 
@@ -567,7 +567,7 @@ class TwoFactorSettingsTest {
     fun `a new code waits for the countdown, then says where it went`() = runTest(dispatcher) {
         val fake = FakeTwoFactor()
         val model = opened(fake)
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.submitStart("pw-123456789012", "+31612345612")
         dispatcher.scheduler.advanceUntilIdle()
 
@@ -588,12 +588,12 @@ class TwoFactorSettingsTest {
         val fake = FakeTwoFactor()
         val model = opened(fake)
 
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.cancel()
         dispatcher.scheduler.advanceUntilIdle()
         assertEquals(0, fake.cancels, "nothing was started on the server yet")
 
-        model.begin(TwoFactorAction.TURN_ON)
+        model.begin(TwoFactorAction.TURN_ON_TEXT)
         model.submitStart("pw-123456789012", "+31612345612")
         dispatcher.scheduler.advanceUntilIdle()
         model.cancel()

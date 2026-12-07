@@ -170,6 +170,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         // notification never goes backwards.
         var batchBytes = queue.all().sumOf { it.size.coerceAtLeast(0) }
         var doneBytes = 0L
+        var reportedAt = 0L
 
         /*
          * Drained, not iterated. A snapshot taken at the start missed every
@@ -204,8 +205,20 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                     status = api.uploadChunk(item.id, offset, source.slice(offset, end))
                     if (status.received <= offset) return Result.retry()   // no progress; back off
                     offset = status.received
-                    setProgress(workDataOf("id" to item.id, "sent" to offset, "total" to item.size))
-                    notify(doneBytes + offset, batchBytes, queue.all().size, item.name)
+                    /*
+                     * Reported a few times a second at most, and always at a
+                     * file's last chunk. On a fast network a chunk lands every
+                     * few dozen milliseconds, and every report was a database
+                     * write, a notification -- which Android drops past a few
+                     * a second anyway -- and a re-read of the queue, here and
+                     * on screen.
+                     */
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (offset >= item.size || now - reportedAt >= PROGRESS_EVERY_MS) {
+                        reportedAt = now
+                        setProgress(workDataOf("id" to item.id, "sent" to offset, "total" to item.size))
+                        notify(doneBytes + offset, batchBytes, queue.all().size, item.name)
+                    }
                     // Leaves the link mostly free for whatever is on screen.
                     // Cancellable, so stopping the work is still immediate.
                     val pause = UploadPacing.pauseMillis(watching)
@@ -299,6 +312,9 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         private const val CHANNEL = "cloudhub-uploads"
         private const val NOTIFICATION_ID = 4021
 
+        /** The least time between two progress reports for one file. */
+        private const val PROGRESS_EVERY_MS = 400L
+
         /**
          * Created once, before anything is posted.
          *
@@ -359,6 +375,29 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                     StageResult.NoRoom(needed, 0L)
                 else StageResult.Unreadable
             }
+        }
+
+        /**
+         * Stage a file this app already owns -- a photo or clip the camera
+         * just wrote for it -- by moving it rather than copying it.
+         *
+         * Copied, a capture needed room for itself twice over, and the
+         * original stayed in the cache after its upload, for good: every
+         * photo and video ever taken from the app, a second time.
+         */
+        fun adopt(context: Context, file: File, name: String): StageResult {
+            if (!file.isFile) return StageResult.Unreadable
+            val dir = File(context.filesDir, "uploads").apply { mkdirs() }
+            val id = "a" + java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+            val target = File(dir, id)
+            if (file.renameTo(target)) {
+                return StageResult.Staged(QueuedUpload(id, name, target.absolutePath, "/", target.length()))
+            }
+            // Not one filesystem after all: copy as for anything else, and the
+            // capture goes once the copy is made.
+            val staged = stage(context, android.net.Uri.fromFile(file), name)
+            if (staged is StageResult.Staged) file.delete()
+            return staged
         }
 
         /** What the provider says the file weighs, or -1 when it will not say. */

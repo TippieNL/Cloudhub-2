@@ -48,6 +48,57 @@ fun TextPrompt(
 }
 
 /**
+ * What a delete from the file list is about to take: the paths, and enough
+ * about them to say so.
+ */
+data class DeleteRequest(val paths: List<String>, val name: String? = null, val folder: Boolean = false) {
+
+    val title: String get() =
+        if (paths.size == 1) "Delete ${name ?: "this item"}?" else "Delete ${paths.size} items?"
+
+    /*
+     * The server moves files to the trash unless it is set to delete them for
+     * good, and the list cannot know which without asking -- so it says both,
+     * in the photo viewer's words.
+     */
+    val body: String get() = when {
+        paths.size > 1 -> "They go to the trash, where they can be restored"
+        folder -> "The folder and everything in it go to the trash, where they can be restored"
+        else -> "It goes to the trash, where it can be restored"
+    } + " — unless this server is set to delete files permanently."
+
+    companion object {
+        fun of(entry: FileEntry) = DeleteRequest(listOf(entry.path), entry.name, entry.isDirectory)
+
+        /** A selection, named when it is one item the list can still see. */
+        fun of(paths: Collection<String>, shown: List<FileEntry>): DeleteRequest {
+            val only = paths.singleOrNull()?.let { path -> shown.firstOrNull { it.path == path } }
+            return if (only != null) of(only) else DeleteRequest(paths.toList())
+        }
+    }
+}
+
+/**
+ * Asked before a delete from the file list.
+ *
+ * The sheet and the selection bar used to delete on the first tap -- one
+ * stray touch, and a folder was gone -- where the photo viewer and the web
+ * app both ask first.
+ */
+@Composable
+fun ConfirmDelete(request: DeleteRequest, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(request.title) },
+        text = { Text(request.body) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/**
  * Choose a destination by browsing, not by typing a path.
  *
  * Folders only: a file is never a valid destination, so it is not offered.

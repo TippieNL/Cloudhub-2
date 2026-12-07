@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.tippie.cloudhub.net.ApiError
 import nl.tippie.cloudhub.net.CloudHubApi
+import nl.tippie.cloudhub.net.CodeChannel
 import nl.tippie.cloudhub.net.CodeSent
 import nl.tippie.cloudhub.net.LoginResult
 import nl.tippie.cloudhub.net.SecondStep
@@ -36,34 +37,38 @@ sealed interface SignInUiState {
     data class Failed(val error: SignInError) : SignInUiState
 
     /**
-     * The password was right, and the account also wants the code texted to
-     * its phone. The server has not signed this session in, and will not
-     * until the code is checked.
+     * The password was right, and the account also wants the code sent to its
+     * email address or phone. The server has not signed this session in, and
+     * will not until the code is checked.
      */
     data class Code(val step: CodeStep) : SignInUiState
 }
 
 /**
- * The code step of signing in, for an account with SMS two-step verification.
+ * The code step of signing in, for an account with two-step verification: a
+ * code by email or by text message, whichever the server sends this account.
  *
  * Times are on the view model's clock, so the resend countdown can be checked
  * without waiting a minute for it.
  */
 data class CodeStep(
-    /** The last two digits of the number the code goes to. */
+    val channel: CodeChannel = CodeChannel.SMS,
+    /** The masked address an emailed code goes to, "k•••@example.com"; null with none yet. */
+    val address: String? = null,
+    /** The last two digits of the number a texted code goes to. */
     val phoneEnding: String? = null,
     val codeLength: Int = 6,
-    /** False when the server cannot text this account: a recovery code is the only way in. */
-    val smsAvailable: Boolean = true,
-    /** Entering one of the account's recovery codes rather than a texted code. */
+    /** False when no code can be sent to this account: a recovery code is the only way in. */
+    val canSend: Boolean = true,
+    /** Entering one of the account's recovery codes rather than the code that was sent. */
     val recovery: Boolean = false,
-    /** A text is being asked for. */
+    /** A code is being asked for. */
     val sending: Boolean = false,
     /** A code is being checked. */
     val verifying: Boolean = false,
     /** When another code may be asked for. */
     val resendAt: Long = 0,
-    /** How the text is coming along: sending, sent, sent earlier. */
+    /** How the code is coming along: sending, sent, sent earlier. */
     val notice: String? = null,
     val error: String? = null,
     /** Counts refused codes, so the screen shakes and clears the field once for each. */
@@ -73,21 +78,43 @@ data class CodeStep(
     fun resendWait(now: Long): Int = if (resendAt <= now) 0 else ((resendAt - now + 999) / 1000).toInt()
 
     fun canResend(now: Long): Boolean =
-        smsAvailable && !recovery && !sending && !verifying && resendWait(now) == 0
+        canSend && !recovery && !sending && !verifying && resendWait(now) == 0
+
+    val byEmail: Boolean get() = channel == CodeChannel.EMAIL
 
     /** What the step asks for, in a sentence. */
     val prompt: String get() = when {
         recovery -> "Enter one of the recovery codes you saved when you turned on two-step verification. Each one works once."
+        byEmail -> "Enter the $codeLength-digit code we sent to ${address ?: "your email address"}. Not there? Check your spam folder."
         phoneEnding != null -> "Enter the $codeLength-digit code we sent to your phone number ending in $phoneEnding."
         else -> "Enter the $codeLength-digit code we sent to your phone."
+    }
+
+    /** For "Use … instead", switching back from a recovery code. */
+    val codeKind: String get() = if (byEmail) "an emailed code" else "a texted code"
+
+    /** Asked to verify with nothing typed. */
+    val blankError: String get() = when {
+        recovery -> "Enter a recovery code."
+        byEmail -> "Enter the code from the email."
+        else -> "Enter the code from the text message."
+    }
+
+    /** Why a recovery code is all there is, when no code can be sent. */
+    val noCodeNotice: String get() = when {
+        byEmail && address == null ->
+            "Sign-in codes now come by email, and this account has no address for them yet. Use one of your " +
+                "recovery codes, then add an address in Settings under Two-step verification."
+        byEmail -> "This server cannot send email right now. Use one of your recovery codes, or ask your administrator."
+        else -> "This server cannot send text messages right now. Use one of your recovery codes, or ask your administrator."
     }
 }
 
 /**
  * What a typed code is cleaned to before it is sent.
  *
- * A texted code is digits only -- pasted from a message it can arrive with
- * spaces or a trailing full stop -- and never longer than the code. A
+ * An emailed or texted code is digits only -- pasted from a message it can
+ * arrive with spaces or a trailing full stop -- and never longer than the code. A
  * recovery code is left to the server, which ignores case, spaces and dashes,
  * so only its length is bounded here.
  */
@@ -218,10 +245,18 @@ class SignInViewModel(
      */
     private var recoveryCodesLeft: Int? = null
 
+    /** How the account's codes come, for that notice. */
+    private var recoveryChannel: CodeChannel = CodeChannel.SMS
+
     fun takeRecoveryNotice(): String? = recoveryCodesLeft?.let { left ->
         recoveryCodesLeft = null
-        "Signed in with a recovery code; $left left. If your phone is gone, change the number in " +
-            "Settings under Two-step verification."
+        if (recoveryChannel == CodeChannel.EMAIL) {
+            "Signed in with a recovery code; $left left. If you cannot get into your email, change the address in " +
+                "Settings under Two-step verification."
+        } else {
+            "Signed in with a recovery code; $left left. If your phone is gone, change the number in " +
+                "Settings under Two-step verification."
+        }
     }
 
     fun submit(username: String, password: String) {
@@ -279,20 +314,22 @@ class SignInViewModel(
     }
 
     /**
-     * The step, as it opens. Texting the code is asked for here rather than
+     * The step, as it opens. Sending the code is asked for here rather than
      * by the login answer, so the code is sent only to an app that can take
      * it -- and only once, unless the app comes back to a code still valid.
      */
     private fun codeStep(info: SecondStep): SignInUiState.Code {
+        val channel = info.codeChannel
         val step = CodeStep(
+            channel = channel,
+            address = if (channel == CodeChannel.EMAIL) info.shownTo else null,
             phoneEnding = info.phoneEnding,
             codeLength = info.codeLength,
-            smsAvailable = info.smsAvailable,
-            recovery = !info.smsAvailable,
+            canSend = info.canSend,
+            recovery = !info.canSend,
         )
         return when {
-            !info.smsAvailable -> SignInUiState.Code(step.copy(
-                notice = "This server cannot send text messages right now. Use one of your recovery codes, or ask your administrator."))
+            !step.canSend -> SignInUiState.Code(step.copy(notice = step.noCodeNotice))
             info.codeSent -> SignInUiState.Code(step.copy(
                 notice = "A code was already sent, and still works.",
                 resendAt = clock() + info.resendIn * 1000L))
@@ -322,6 +359,7 @@ class SignInViewModel(
                 val minutes = maxOf(1, ((sent.expiresIn ?: 300) + 30) / 60)
                 _state.value = SignInUiState.Code(step.copy(
                     sending = false,
+                    address = if (step.byEmail) sent.shownTo ?: step.address else step.address,
                     phoneEnding = sent.phoneEnding ?: step.phoneEnding,
                     notice = "Code sent. It works for $minutes minute${if (minutes == 1) "" else "s"}.",
                     error = null,
@@ -340,7 +378,7 @@ class SignInViewModel(
         )
     }
 
-    /** Check what was typed: the texted code, or a recovery code. */
+    /** Check what was typed: the code that was sent, or a recovery code. */
     fun verify(typed: String) {
         val step = (_state.value as? SignInUiState.Code)?.step ?: return
         // The same guard as submit(): a sixth digit landing as the Verify
@@ -349,8 +387,7 @@ class SignInViewModel(
         val calls = secondStep ?: return
         val code = CodeInput.clean(typed.trim(), step.recovery, step.codeLength)
         if (code.isBlank()) {
-            _state.value = SignInUiState.Code(step.copy(
-                error = if (step.recovery) "Enter a recovery code." else "Enter the code from the text message."))
+            _state.value = SignInUiState.Code(step.copy(error = step.blankError))
             return
         }
         _state.value = SignInUiState.Code(step.copy(verifying = true, error = null))
@@ -363,6 +400,7 @@ class SignInViewModel(
                 onSuccess = { result ->
                     if (result.success) {
                         recoveryCodesLeft = result.recoveryCodesLeft
+                        recoveryChannel = now.channel
                         _state.value = SignInUiState.Success
                     } else {
                         _state.value = SignInUiState.Code(now.copy(
@@ -381,10 +419,10 @@ class SignInViewModel(
         }
     }
 
-    /** Between a texted code and a recovery code. Without SMS, recovery is all there is. */
+    /** Between the code that was sent and a recovery code. With no code to send, recovery is all there is. */
     fun switchMethod() {
         val step = (_state.value as? SignInUiState.Code)?.step ?: return
-        if (step.verifying || !step.smsAvailable) return
+        if (step.verifying || !step.canSend) return
         _state.value = SignInUiState.Code(step.copy(recovery = !step.recovery, error = null))
     }
 

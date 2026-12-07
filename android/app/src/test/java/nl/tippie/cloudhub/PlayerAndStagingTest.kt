@@ -67,6 +67,29 @@ class ResumePolicyTest {
         assertEquals(entries, ResumePolicy.prune(entries, 2))
         assertTrue(ResumePolicy.prune(entries, 0).isEmpty())
     }
+
+    @Test
+    fun `a film watched again is the most recent, not the first to be forgotten`() {
+        val watched = linkedMapOf("/old.mp4" to 60_000L, "/b.mp4" to 60_000L, "/c.mp4" to 60_000L)
+        val again = ResumePolicy.remembered(watched, "/old.mp4", 90_000L)
+        assertEquals(listOf("/b.mp4", "/c.mp4", "/old.mp4"), again.keys.toList())
+        assertEquals(90_000L, again["/old.mp4"])
+    }
+
+    @Test
+    fun `a position of nothing forgets the film`() {
+        val watched = linkedMapOf("/a.mp4" to 60_000L, "/b.mp4" to 60_000L)
+        assertEquals(listOf("/b.mp4"), ResumePolicy.remembered(watched, "/a.mp4", 0L).keys.toList())
+    }
+
+    @Test
+    fun `remembering stays within the bound`() {
+        val full = (1..ResumePolicy.MAX_REMEMBERED).associate { "/$it.mp4" to 60_000L }
+        val more = ResumePolicy.remembered(full, "/new.mp4", 60_000L)
+        assertEquals(ResumePolicy.MAX_REMEMBERED, more.size)
+        assertFalse("/1.mp4" in more)
+        assertEquals("/new.mp4", more.keys.last())
+    }
 }
 
 class StagingSpaceTest {

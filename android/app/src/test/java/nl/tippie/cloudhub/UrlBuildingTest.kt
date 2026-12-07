@@ -3,10 +3,13 @@ package nl.tippie.cloudhub
 import nl.tippie.cloudhub.data.ServerAddress
 import nl.tippie.cloudhub.net.CloudHubApi
 import nl.tippie.cloudhub.net.CloudHubClient
+import nl.tippie.cloudhub.net.FileEntry
 import nl.tippie.cloudhub.net.InMemoryCookieStore
 import nl.tippie.cloudhub.net.PinnedCertificates
+import nl.tippie.cloudhub.net.thumbnailVersion
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -67,6 +70,36 @@ class UrlBuildingTest {
         }
     }
 
+    private val beach = FileEntry(
+        name = "beach.jpg", path = "/Photos/beach.jpg", isDirectory = false,
+        size = 48_213, modified = "2026-10-24T21:14:19+00:00",
+    )
+
+    @Test fun `a thumbnail url carries the photo's time and size, and the server's format once known`() {
+        val api = apiFor("http://host:8000")
+        val before = api.thumbnailUrl(beach)
+        assertEquals("/api/thumbnail", before.queryParameter("route"))
+        assertEquals("/Photos/beach.jpg", before.queryParameter("path"))
+        assertEquals("2026-10-24T21:14:19+00:00-48213", before.queryParameter("v"))
+        assertNull(before.queryParameter("t"), "no format is claimed before the server has said one")
+
+        api.thumbnailFormat = 2
+        assertEquals("2", api.thumbnailUrl(beach).queryParameter("t"))
+    }
+
+    @Test fun `a photo replaced within the second it arrived still gets a new thumbnail url`() {
+        // Times are whole seconds: the same time, a different photo. The same
+        // URL would keep the old picture in caches that hold it for a year.
+        val api = apiFor("http://host:8000")
+        assertNotEquals(api.thumbnailUrl(beach), api.thumbnailUrl(beach.copy(size = 51_007)))
+        assertEquals(api.thumbnailUrl(beach), api.thumbnailUrl(beach.copy()), "while the same file keeps its URL")
+    }
+
+    @Test fun `the duplicates screen versions its thumbnails the same way`() {
+        val url = apiFor("http://host").thumbnailUrlFor("/a.jpg", thumbnailVersion("1700000000", 99))
+        assertEquals("1700000000-99", url.queryParameter("v"))
+    }
+
     @Test fun `a subtitle is addressed by its own path`() {
         // Media3 is handed this as a string and fetches it itself, so the path
         // has to survive the round trip through the query intact -- spaces and
@@ -112,5 +145,32 @@ class UrlBuildingTest {
     @Test fun `plain http is recognised so its cost can be stated`() {
         assertTrue(ServerAddress.isInsecure("http://192.168.1.10:8000"))
         assertTrue(!ServerAddress.isInsecure("https://files.example.com"))
+    }
+
+    @Test fun `a typed scheme is told from one the app added`() {
+        assertTrue(ServerAddress.hasScheme("http://100.101.102.103:8080"))
+        assertTrue(ServerAddress.hasScheme("  HTTPS://files.example.com"))
+        assertTrue(!ServerAddress.hasScheme("100.101.102.103:8080"))
+        assertTrue(!ServerAddress.hasScheme("files.example.com/https://"))
+        assertEquals("http://100.101.102.103:8080/cloud", ServerAddress.plainHttp("https://100.101.102.103:8080/cloud"))
+    }
+
+    @Test fun `addresses on a LAN, a VPN or a tailnet are private`() {
+        for (host in listOf(
+            "100.101.102.103", "100.64.0.1", "100.127.255.254",        // Tailscale, and carrier-grade NAT
+            "10.0.0.5", "172.16.0.1", "172.31.255.1", "192.168.1.10", "169.254.10.1", "127.0.0.1",
+            "::1", "fd7a:115c:a1e0::1", "fc00::1", "fe80::1", "[fd7a:115c:a1e0::1]",
+            "localhost", "nas", "NAS.local", "box.lan", "server.home.arpa", "files.internal",
+            "nas.tail1234.ts.net", "nas.ts.net.",
+        )) assertTrue(ServerAddress.isPrivate(host), host)
+    }
+
+    @Test fun `addresses on the internet are not`() {
+        for (host in listOf(
+            "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.169.0.1",
+            "2001:db8::1", "2a00:1450::200e",
+            "files.example.com", "192.168.1.10.example.com", "local.example.com", "ts.net.example.com",
+            "1.2.3", "300.1.1.1", "",
+        )) assertTrue(!ServerAddress.isPrivate(host), host)
     }
 }

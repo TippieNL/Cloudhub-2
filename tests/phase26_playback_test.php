@@ -148,24 +148,29 @@ $checks['a file too big to fetch whole gets the icon instead'] =
 // The API method existed and nothing called it: every device decoded its own
 // frame, every time, forever.
 $checks['the decoded frame is handed back to the server'] =
-    str_contains($cards, 'api.contributeVideoThumbnail(entry.path, encoded)')
-    && str_contains($cards, 'VideoThumbnails.markContributed(entry.path)');
+    str_contains($cards, 'api.contributeThumbnail(entry.path, encoded)')
+    // Remembered by the frame's own key -- path and version -- and only
+    // until the folder is listed again.
+    && str_contains($cards, 'VideoThumbnails.markContributed(key)');
+// Caught, all but cancellation: a scroll away is not swallowed as a failure.
 $checks['a thumbnail that could not be stored is not an error'] =
-    str_contains($cards, 'runCatching {');
+    (bool)preg_match('#private suspend fun contributeFrame.*?catch \\(e: CancellationException\\) \\{\\s*throw e.*?catch \\(_: Exception\\)#s', $cards);
 $checks['the frame is scaled to something the server accepts'] =
-    str_contains($cards, 'VideoThumbnails.scaledSize(frame.width, frame.height)')
+    str_contains($cards, 'webpOf(state, VideoThumbnails.MAX_EDGE_PX, VideoThumbnails.QUALITY)')
+    && str_contains($cards, 'VideoThumbnails.scaledSize(picture.width, picture.height, maxEdge)')
     && str_contains($thumbs, 'const val MAX_EDGE_PX = 640');
 
 /* --- what the cache costs, shown ------------------------------------------- */
 
 // Spelling updated with the settings redesign: the size and the clear action
 // became one row that shows what it holds and empties on a tap. What is pinned
-// is that both are still there.
+// is that both are still there -- and, since 5.4, that the emptying is done off
+// the main thread, where deleting a full cache could freeze the screen.
 $checks['the video cache can be seen and emptied'] =
     str_contains($settings, 'title = "Cached video"')
     && str_contains($settings, 'onClearVideoCache()')
-    && str_contains($settings, 'humanBytes(video)')
-    && str_contains($main, 'onClearVideoCache = { MediaCache.clear(this@MainActivity) }');
+    && str_contains($settings, 'sizeLabel(video)')
+    && str_contains($main, 'onClearVideoCache = { lifecycleScope.launch(Dispatchers.IO) { MediaCache.clear(this@MainActivity) } }');
 
 $bad = false;
 foreach ($checks as $name => $ok) {

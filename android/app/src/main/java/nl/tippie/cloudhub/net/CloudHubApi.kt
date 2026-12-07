@@ -56,16 +56,39 @@ class CloudHubApi(
         return builder.build()
     }
 
-    fun thumbnailUrl(entry: FileEntry): HttpUrl =
-        url("/api/thumbnail", "path" to entry.path, "v" to entry.modified)
+    /**
+     * The server's thumbnail format, once known: read from the config and
+     * kept across launches (see [onThumbnailFormat]), so the first screen of a
+     * new launch asks with the same URLs as the last one did.
+     */
+    @Volatile var thumbnailFormat: Int? = null
+
+    /** Told when the config says what the format is, so it can be kept. */
+    @Volatile var onThumbnailFormat: ((Int?) -> Unit)? = null
 
     /**
-     * A thumbnail for a path with no listing row behind it -- the duplicates
-     * screen has paths, not entries. No version marker, so the browser cache
-     * may serve a stale frame for a replaced file; a 44dp preview beside a
-     * name and a folder is not where that matters.
+     * Whether the server keeps a picture of a photo drawn here, where it
+     * cannot make that photo's thumbnail itself: from the config, so false
+     * until it has been read, and for a server from before 5.4.1.
      */
-    fun thumbnailUrlFor(path: String): HttpUrl = url("/api/thumbnail", "path" to path)
+    @Volatile var takesPhotoThumbnails: Boolean = false
+
+    /**
+     * A thumbnail, never the original: a 512 px WebP the server makes once and
+     * keeps. The file's modified time and size and the server's thumbnail
+     * format are in the URL, so a replaced file or a new format is a new URL --
+     * the caches here and on the server hold one for a year, keyed on exactly
+     * this. The size is there because times are whole seconds: a photo
+     * replaced within the second it arrived keeps its time, rarely its size.
+     */
+    fun thumbnailUrl(entry: FileEntry): HttpUrl = thumbnailUrlFor(entry.path, thumbnailVersion(entry.modified, entry.size))
+
+    /**
+     * The same for a path with no listing row behind it -- the duplicates
+     * screen has paths, times and sizes, not entries.
+     */
+    fun thumbnailUrlFor(path: String, version: String? = null): HttpUrl =
+        url("/api/thumbnail", "path" to path, "v" to version, "t" to thumbnailFormat?.toString())
 
     fun streamUrl(path: String): HttpUrl = url("/api/files/stream", "path" to path)
 
@@ -101,7 +124,7 @@ class CloudHubApi(
     /**
      * Sign in with a password.
      *
-     * For an account with SMS two-step verification a right password is only
+     * For an account with two-step verification a right password is only
      * half of it: the server answers 401 TWO_FACTOR_REQUIRED, with a fresh
      * session and CSRF token that are not signed in yet. That comes back as a
      * [LoginResult] carrying [LoginResult.twoFactor] rather than as an error,
@@ -130,16 +153,16 @@ class CloudHubApi(
 
     /* ---- the second step of signing in ------------------------------------
      *
-     * For a session whose password was right and whose account wants a texted
-     * code as well. Each acts on that session's waiting sign-in; once it has
+     * For a session whose password was right and whose account wants a code
+     * as well, by email or by text message (see SecondStep). Each acts on that session's waiting sign-in; once it has
      * lapsed (15 minutes) or been cancelled they answer 401
      * TWO_FACTOR_EXPIRED, which means "enter the password again".
      */
 
-    /** Text a code to the account's phone. Refused for a while after the last one. */
+    /** Send a code to the account's address or phone. Refused for a while after the last one. */
     suspend fun sendSignInCode(): CodeSent = post("/api/auth/two-factor/send", emptyMap()) { decode(it) }
 
-    /** Check the texted code; on success the session is signed in, with a new ID and CSRF token. */
+    /** Check the code; on success the session is signed in, with a new ID and CSRF token. */
     suspend fun verifySignIn(code: String): LoginResult =
         post("/api/auth/two-factor/verify", mapOf("code" to code)) {
             decode<LoginResult>(it).also { r -> client.csrfToken = r.csrfToken }
@@ -157,42 +180,36 @@ class CloudHubApi(
     /* ---- managing two-step verification -----------------------------------
      *
      * The signed-in account's own. Like the password, open to every role, and
-     * every change asks for the current password and a texted code; see
+     * every change asks for the current password and a code; see
      * TwoFactorStage for the shape of a change.
      */
 
     suspend fun twoFactor(): TwoFactorOverview = get("/api/users/me/two-factor") { decode(it) }
 
     /**
-     * Begin a change: "phone" turns it on or moves it to [phone], "disable"
-     * turns it off, "recovery" replaces the recovery codes. With
-     * [useRecoveryCode] the current phone is answered with a recovery code, so
-     * nothing is texted to it -- for a phone that is lost.
+     * Begin a change: "email" or "phone" turns it on or moves codes to
+     * [destination] -- the new address, or the new number -- "disable" turns
+     * it off, "recovery" replaces the recovery codes. With [useRecoveryCode]
+     * the current address or phone is answered with a recovery code, so
+     * nothing is sent to it -- for a mailbox or a phone that is out of reach.
      */
     suspend fun startTwoFactorChange(
         action: String,
         currentPassword: String,
-        phone: String? = null,
+        destination: String? = null,
         useRecoveryCode: Boolean = false,
-    ): TwoFactorStage {
-        val body = buildMap {
-            put("action", action)
-            put("currentPassword", currentPassword)
-            if (phone != null) put("phone", phone)
-            put("method", if (useRecoveryCode) "recovery" else "sms")
-        }
-        return post("/api/users/me/two-factor/start", body) { decode(it) }
-    }
+    ): TwoFactorStage =
+        post("/api/users/me/two-factor/start", twoFactorStartBody(action, currentPassword, destination, useRecoveryCode)) { decode(it) }
 
-    /** Text the code for the change under way again. */
+    /** Send the code for the change under way again. */
     suspend fun resendTwoFactorCode(): TwoFactorStage =
         post("/api/users/me/two-factor/resend", emptyMap()) { decode(it) }
 
-    /** Answer the step the change is at with a texted code. */
+    /** Answer the step the change is at with the code that was sent. */
     suspend fun confirmTwoFactorChange(code: String): TwoFactorStage =
         post("/api/users/me/two-factor/confirm", mapOf("code" to code)) { decode(it) }
 
-    /** Answer the current phone's step with a recovery code instead. */
+    /** Answer the current address's or phone's step with a recovery code instead. */
     suspend fun confirmTwoFactorChangeWithRecoveryCode(recoveryCode: String): TwoFactorStage =
         post("/api/users/me/two-factor/confirm", mapOf("recoveryCode" to recoveryCode)) { decode(it) }
 
@@ -200,7 +217,26 @@ class CloudHubApi(
     suspend fun cancelTwoFactorChange(): SimpleResult =
         post("/api/users/me/two-factor/cancel", emptyMap()) { decode(it) }
 
-    suspend fun config(): ServerConfigInfo = get("/api/files/config") { decode(it) }
+    suspend fun config(): ServerConfigInfo =
+        get<ServerConfigInfo>("/api/files/config") { decode(it) }.also { config ->
+            takesPhotoThumbnails = config.clientPhotoThumbnails
+            if (config.thumbnailFormat != thumbnailFormat) {
+                thumbnailFormat = config.thumbnailFormat
+                onThumbnailFormat?.invoke(config.thumbnailFormat)
+            }
+        }
+
+    /**
+     * Carry the server's thumbnail scan on for one slice -- about
+     * [ServerConfigInfo.thumbnailScanSeconds] -- and say how far it has got.
+     * [restart] begins a new one; otherwise a finished scan less than a day
+     * old answers at once, doing nothing. Needs write access.
+     */
+    suspend fun continueThumbnailScan(restart: Boolean = false): ThumbnailScanProgress =
+        postJson("/api/thumbnails/scan", """{"restart":$restart}""") { decode(it) }
+
+    /** How far the thumbnail scan has got, doing no work. Anyone signed in may ask. */
+    suspend fun thumbnailScan(): ThumbnailScanProgress = get("/api/thumbnails/scan") { decode(it) }
 
     /* ---- storage --------------------------------------------------------- */
 
@@ -375,8 +411,13 @@ class CloudHubApi(
         response.body ?: throw ApiError(response.code, "EMPTY", "The server sent no content.")
     }
 
-    /** Hand a locally decoded video frame back, so the web app benefits too. */
-    suspend fun contributeVideoThumbnail(path: String, webpBase64: String): SimpleResult =
+    /**
+     * Hand a thumbnail made here back to the server, so the web app and other
+     * devices benefit too: a video's frame, or a photo's picture where the
+     * server could not make one (a server from before 5.4.1 takes frames only).
+     * The route keeps its old name: older servers know it by that.
+     */
+    suspend fun contributeThumbnail(path: String, webpBase64: String): SimpleResult =
         postJson("/api/thumbnail/video",
             """{"path":${str(path)},"image":${str(webpBase64)}}""") { decode(it) }
 
@@ -454,4 +495,28 @@ class CloudHubApi(
             return parse(body)
         }
     }
+}
+
+/**
+ * A thumbnail URL's `v`: the file's time and size together, the way the web
+ * client writes it too (see [CloudHubApi.thumbnailUrl]).
+ */
+fun thumbnailVersion(modified: String, size: Long): String = "$modified-$size"
+
+/**
+ * What POST /api/users/me/two-factor/start is sent: the new address under
+ * "email", a new number under "phone" -- the names every kind of server reads.
+ */
+internal fun twoFactorStartBody(
+    action: String,
+    currentPassword: String,
+    destination: String?,
+    useRecoveryCode: Boolean,
+): Map<String, String> = buildMap {
+    put("action", action)
+    put("currentPassword", currentPassword)
+    if (destination != null) put(if (action == "email") "email" else "phone", destination)
+    // Only ever "recovery". No server reads anything else from it, and each
+    // defaults to its own way of sending, so naming one could only mislead.
+    if (useRecoveryCode) put("method", "recovery")
 }

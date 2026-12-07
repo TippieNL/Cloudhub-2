@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,7 +33,10 @@ import nl.tippie.cloudhub.data.DownloadRules
 import nl.tippie.cloudhub.data.MediaCache
 import nl.tippie.cloudhub.net.FileEntry
 import nl.tippie.cloudhub.ui.*
+import nl.tippie.cloudhub.work.ForegroundMedia
 import nl.tippie.cloudhub.work.StageResult
+import nl.tippie.cloudhub.work.StagingSpace
+import nl.tippie.cloudhub.work.ThumbnailScanWorker
 import nl.tippie.cloudhub.work.UploadQueue
 import nl.tippie.cloudhub.work.UploadWorker
 
@@ -148,7 +152,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         queue = UploadQueue(this)
-        takeSharedFiles(intent)
+        // Only a new launch carries new files. The same intent comes back when
+        // Android rebuilds the activity -- a language or font size changed, the
+        // process killed in the background -- and when the task is reopened
+        // from Recents, and each of those used to queue the shared files again.
+        val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (savedInstanceState == null && !fromHistory) takeSharedFiles(intent)
 
         // Edge to edge, so the sign-in gradient runs behind the status bar
         // rather than stopping under a band of solid colour. Every other
@@ -168,7 +177,8 @@ class MainActivity : ComponentActivity() {
 
                 val model: FilesViewModel = viewModel(factory = object : ViewModelProvider.Factory {
                     @Suppress("UNCHECKED_CAST")
-                    override fun <T : ViewModel> create(modelClass: Class<T>) = FilesViewModel(app.api) as T
+                    override fun <T : ViewModel> create(modelClass: Class<T>) =
+                        FilesViewModel(app.api, SettingsViewMemory(app.settings)) as T
                 })
                 val signIn: SignInViewModel = viewModel(
                     key = "sign-in",
@@ -287,6 +297,7 @@ class MainActivity : ComponentActivity() {
                 // now wants one, instead of a file list that cannot load.
                 LaunchedEffect(state.signedOut) {
                     if (state.signedOut && screen !is Screen.SignIn && screen !is Screen.Setup) {
+                        app.client.forgetSession()
                         app.settings.signOut()
                         signIn.reset()
                         reset(Screen.SignIn)
@@ -356,6 +367,13 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(state.user?.username) {
                     if (state.user == null) screenState.removeState(Screen.Files.key)
                 }
+                // Photos already on the server get thumbnails in the
+                // background, asked for by an account that may run the scan.
+                // Kept if one is going, so every start costs at most one
+                // request that does nothing.
+                LaunchedEffect(state.user?.username, state.canWrite) {
+                    if (state.canWrite) ThumbnailScanWorker.enqueue(this@MainActivity)
+                }
 
                 screenState.SaveableStateProvider(screen.key) {
                 when (val current = screen) {
@@ -396,6 +414,7 @@ class MainActivity : ComponentActivity() {
                         onSignOut = {
                             lifecycleScope.launch {
                                 runCatching { withContext(Dispatchers.IO) { app.api.logout() } }
+                                app.client.forgetSession()
                                 app.settings.signOut()
                                 signIn.reset()
                                 reset(Screen.SignIn)
@@ -449,14 +468,37 @@ class MainActivity : ComponentActivity() {
                         api = app.api,
                         settings = app.settings,
                         user = state.user,
-                        appVersion = appVersion(),
-                        queuedUploads = queue.all().size,
-                        cacheBytes = thumbnailCacheBytes(),
-                        videoCacheBytes = MediaCache.sizeBytes(this@MainActivity),
+                        appVersion = remember { appVersion() },
+                        /*
+                         * Measured once per visit, off the main thread. Walking
+                         * the image caches is a stat of every file in them --
+                         * tens of thousands, for a full thumbnail cache -- and
+                         * it ran during composition, again on every
+                         * recomposition: each step of the thumbnail scan
+                         * reported to this screen stalled it.
+                         */
+                        usage = produceState<DeviceUsage?>(null) {
+                            value = withContext(Dispatchers.IO) {
+                                DeviceUsage(
+                                    queuedUploads = queue.all().size,
+                                    cacheBytes = thumbnailCacheBytes(),
+                                    videoCacheBytes = MediaCache.sizeBytes(this@MainActivity),
+                                )
+                            }
+                        }.value,
                         theme = theme,
                         onTheme = { theme = it; app.settings.themeChoice = it.name },
-                        onClearCache = { clearThumbnailCache() },
-                        onClearVideoCache = { MediaCache.clear(this@MainActivity) },
+                        // Through the model, so the folder you go back to is
+                        // already in the view just chosen.
+                        grid = state.grid,
+                        onGrid = { model.setGrid(it) },
+                        thumbnailStatus = rememberThumbnailStatus(app.api, app.settings),
+                        onPrepareThumbnails = if (state.canWrite) {
+                            { ThumbnailScanWorker.enqueue(this@MainActivity, restart = true) }
+                        } else null,
+                        // Off the main thread: emptying a cache deletes every file in it.
+                        onClearCache = { lifecycleScope.launch(Dispatchers.IO) { clearThumbnailCache() } },
+                        onClearVideoCache = { lifecycleScope.launch(Dispatchers.IO) { MediaCache.clear(this@MainActivity) } },
                         onChangeServer = { go(Screen.Setup) },
                         onOpenStorage = { go(Screen.Storage) },
                         onOpenDuplicates = { go(Screen.Duplicates) },
@@ -464,6 +506,7 @@ class MainActivity : ComponentActivity() {
                         onSignOut = {
                             lifecycleScope.launch {
                                 runCatching { withContext(Dispatchers.IO) { app.api.logout() } }
+                                app.client.forgetSession()
                                 app.settings.signOut()
                                 signIn.reset()
                                 reset(Screen.SignIn)
@@ -523,6 +566,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /*
+     * Media open behind the home screen is not being watched. Uploads yield
+     * to a photo or a film on screen (see UploadPacing); left open when the
+     * app was put away, the viewer held them at a crawl until it was closed.
+     */
+    override fun onStart() {
+        super.onStart()
+        ForegroundMedia.shown(true)
+    }
+
+    override fun onStop() {
+        ForegroundMedia.shown(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -537,14 +595,16 @@ class MainActivity : ComponentActivity() {
     }.getOrDefault("unknown")
 
     /**
-     * What Coil's disk cache is holding.
+     * What Coil's disk caches are holding: thumbnails, and the photos opened
+     * full size, which keep a cache of their own (see CloudHubApp.thumbnails).
      *
-     * Measured rather than tracked: the loader writes to it in the background
-     * and nothing else here would know when it grew.
+     * Measured rather than tracked: the loaders write to them in the background
+     * and nothing else here would know when they grew.
      */
     private fun thumbnailCacheBytes(): Long = runCatching {
-        java.io.File(cacheDir, "image_cache").walkBottomUp()
-            .filter { it.isFile }.sumOf { it.length() }
+        listOf("image_cache", "thumbnail_cache").sumOf { dir ->
+            java.io.File(cacheDir, dir).walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+        }
     }.getOrDefault(0L)
 
     /**
@@ -560,6 +620,8 @@ class MainActivity : ComponentActivity() {
     private fun clearThumbnailCache() {
         val loader = imageLoader
         runCatching { loader.diskCache?.clear() }
+        runCatching { app.thumbnails.diskCache?.clear() }
+        // One memory cache, shared by both loaders.
         runCatching { loader.memoryCache?.clear() }
     }
 
@@ -602,6 +664,15 @@ class MainActivity : ComponentActivity() {
         runCatching { java.io.File(java.io.File(cacheDir, "captures"), name).delete() }
     }
 
+    /** The file behind a URI this app gave the camera, or null for anything else. */
+    private fun captureFileOf(uri: Uri): java.io.File? {
+        if (uri.scheme != "content" || uri.authority != "$packageName.fileprovider") return null
+        val segments = uri.pathSegments
+        if (segments.size != 2 || segments[0] != "captures") return null
+        val dir = java.io.File(cacheDir, "captures")
+        return java.io.File(dir, segments[1]).takeIf { it.isFile && it.parentFile == dir }
+    }
+
     /* ---- uploads --------------------------------------------------------- */
 
     /** Files handed over by the Android share sheet. */
@@ -622,9 +693,17 @@ class MainActivity : ComponentActivity() {
             var full: StageResult.NoRoom? = null
             var unreadable = 0
             for (uri in uris) {
-                when (val staged = UploadWorker.stage(this@MainActivity, uri, displayName(uri))) {
+                // A photo or clip just taken is already this app's file: moved
+                // into the queue, not copied -- no second copy of a long video
+                // to find room for, and none left behind in the cache, where
+                // every capture used to stay after its upload.
+                val capture = captureFileOf(uri)
+                val name = capture?.name ?: displayName(uri)
+                val staged = if (capture != null) UploadWorker.adopt(this@MainActivity, capture, name)
+                    else UploadWorker.stage(this@MainActivity, uri, name)
+                when (staged) {
                     is StageResult.Staged -> {
-                        queue.add(staged.upload.copy(name = displayName(uri), targetPath = uploadTarget))
+                        queue.add(staged.upload.copy(name = name, targetPath = uploadTarget))
                         queued++
                     }
                     is StageResult.NoRoom -> full = staged
@@ -722,10 +801,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Files being fetched to open, so a second tap does not fetch one twice. */
+    private val opening = mutableSetOf<String>()
+
+    /**
+     * Hand a file with no viewer here -- a PDF, a text file, a document -- to
+     * an app that has one.
+     *
+     * It used to hand over the file's address on the server, which no other
+     * app can open: every request needs this app's session, and a server with
+     * its own certificate is trusted by this app alone. So a PDF opened a
+     * browser at a sign-in error. The file is fetched first, and offered
+     * read-only through the app's FileProvider, as a shared photo is.
+     */
     private fun openExternally(entry: FileEntry) {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(app.api.previewUrl(entry.path).toString()))
-        runCatching { startActivity(intent) }.onFailure {
-            Toast.makeText(this, "No app can open ${entry.name}", Toast.LENGTH_LONG).show()
+        if (!opening.add(entry.path)) return
+        val free = runCatching { cacheDir.usableSpace }.getOrDefault(0L)
+        if (!StagingSpace.hasRoom(free, entry.size)) {
+            opening.remove(entry.path)
+            Toast.makeText(this, "Not enough space on this phone to open ${entry.name}", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Opening ${entry.name}…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            try {
+                val uri = LocalCopies.copyOf(this@MainActivity, app.api, entry, cachedAs = null)
+                startActivity(LocalCopies.viewIntent(uri, entry))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: android.content.ActivityNotFoundException) {
+                Toast.makeText(this@MainActivity, "No app on this phone opens ${entry.name}", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "Could not open ${entry.name}: ${e.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                opening.remove(entry.path)
+            }
         }
     }
 

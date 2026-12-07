@@ -1,0 +1,462 @@
+<?php
+declare(strict_types=1);
+namespace CloudHub\Services;
+
+use RuntimeException;
+
+/**
+ * Thumbnails for everything already in the store, made in the background a
+ * slice at a time.
+ *
+ * A gallery makes a thumbnail the first time it is asked for one, which is
+ * fine for a photo uploaded today and slow for the ten thousand that were
+ * there before thumbnails were kept: every folder is a cold cache the first
+ * time it is opened. This works through the store ahead of anyone looking, in
+ * three passes, each resumable from where the last slice stopped:
+ *
+ *  - walk: list every image and video, a folder at a time, into a file on
+ *    disk -- so a store of a million photos costs a file of their names, not a
+ *    million entries in memory;
+ *  - make: read that list from where it got to and give every image -- and,
+ *    where the server has ffmpeg, every video -- a current thumbnail,
+ *    skipping those that have one and those known to be unreadable, and bring
+ *    video frames over from the first layout;
+ *  - sweep: walk the mirror and remove what no longer belongs to anything --
+ *    thumbnails of files deleted outside CloudHub, stale ones, half-written
+ *    leftovers -- and finally the first layout's folder.
+ *
+ * Paths are written down URL-encoded, one to a line: a file name may hold any
+ * byte but "/" and NUL, which JSON cannot carry and a newline would split.
+ *
+ * One scan at a time, whoever asks: a slice holds the scan (see hold()), and a
+ * second caller is told the scan is busy and shown how far it has got.
+ */
+final class ThumbnailScan
+{
+    /** How long one request carries the scan on for. */
+    public const SLICE_SECONDS = 8;
+
+    /** How long a finished scan stands before another is begun without being asked for. */
+    public const FRESH_SECONDS = 86400;
+
+    /** A half-written thumbnail older than this belongs to a request that died. */
+    private const STALE_TEMP_SECONDS = 3600;
+
+    /**
+     * How long a claim on the scan outlives the slice it was taken for. A
+     * slice can run past its own deadline by one photo's decode or one large
+     * folder's walk; a claim older than this belongs to a slice that died.
+     */
+    private const CLAIM_GRACE_SECONDS = 120;
+
+    private const COUNTS = ['generated' => 0, 'valid' => 0, 'adopted' => 0, 'failed' => 0, 'skipped' => 0, 'removed' => 0];
+
+    private string $stateFile;
+    private string $listFile;
+    private string $lockFile;
+    private string $claimFile;
+
+    /** @param string $stateDir where the scan keeps its place, `storage/.cache` */
+    public function __construct(private FileService $fs, private ThumbnailService $thumbs, string $stateDir)
+    {
+        $dir = rtrim(str_replace('\\', '/', $stateDir), '/');
+        if (!is_dir($dir)) @mkdir($dir, 0775, true);
+        $this->stateFile = $dir.'/thumbnail-scan.json';
+        $this->listFile = $dir.'/thumbnail-scan.list';
+        $this->lockFile = $dir.'/thumbnail-scan.lock';
+        $this->claimFile = $dir.'/thumbnail-scan.claim';
+    }
+
+    /** How far the last scan got, doing no work. */
+    public function progress(): array
+    {
+        return $this->report($this->load(), false);
+    }
+
+    /**
+     * Carry the scan on for up to $seconds and say how far it has got.
+     *
+     * $restart begins a new scan whatever state the last one is in. Without
+     * it a scan in progress is continued, and a finished one is begun again
+     * only once it is FRESH_SECONDS old -- so a client may ask on every start
+     * and cost the server nothing on most of them.
+     */
+    public function run(float $seconds, bool $restart = false): array
+    {
+        $held = $this->hold($seconds);
+        if ($held === null) return $this->report($this->load(), true);
+        try {
+            $state = $this->load();
+            $stale = $state !== null && $state['phase'] === 'done'
+                && time() - (int)$state['finishedTs'] > self::FRESH_SECONDS;
+            if ($restart || $state === null || $stale) $state = $this->begin();
+
+            $deadline = microtime(true) + max(0.0, $seconds);
+            while ($state['phase'] !== 'done' && microtime(true) < $deadline) {
+                $state = match ($state['phase']) {
+                    'walk' => $this->walk($state, $deadline),
+                    'make' => $this->make($state, $deadline),
+                    'sweep' => $this->sweep($state, $deadline),
+                };
+                $this->save($state);
+            }
+            $this->save($state);
+            return $this->report($state, false);
+        } finally {
+            $this->release($held);
+        }
+    }
+
+    /* ---- one slice at a time ------------------------------------------------ */
+
+    /**
+     * Take the scan for one slice of $seconds, or null when another holds it.
+     *
+     * An advisory lock where the filesystem has one, which goes with the
+     * process however the slice ends. Android's shared storage -- where a
+     * phone keeps storage/.cache -- has none: flock() fails at once, every
+     * time, which read as "another slice holds the scan", so every slice
+     * answered busy and the scan never ran. So a failed lock is only taken
+     * for another slice's when a file nobody else can know of locks; without
+     * advisory locks the scan is claimed instead (see claim()).
+     *
+     * @return array{0:string,1:mixed}|null
+     */
+    private function hold(float $seconds): ?array
+    {
+        $lock = @fopen($this->lockFile, 'c');
+        if ($lock === false) throw new RuntimeException('Unable to open the thumbnail scan', 500);
+        if (@flock($lock, LOCK_EX | LOCK_NB)) return ['lock', $lock];
+        fclose($lock);
+        return $this->locksWork() ? null : $this->claim($seconds);
+    }
+
+    /**
+     * Whether advisory locks work where the scan keeps its place: a new file
+     * of a name nobody else can know is locked, or the filesystem has none.
+     * Asked of the filesystem rather than read from flock()'s error, which
+     * differs from one to another.
+     */
+    private function locksWork(): bool
+    {
+        $probe = $this->lockFile.'.'.bin2hex(random_bytes(6)).'.probe';
+        $h = @fopen($probe, 'x');
+        // Not knowing is the old answer: a slice that may be running elsewhere.
+        if ($h === false) return true;
+        $locked = @flock($h, LOCK_EX | LOCK_NB);
+        if ($locked) @flock($h, LOCK_UN);
+        fclose($h);
+        @unlink($probe);
+        return $locked;
+    }
+
+    /**
+     * Claim the scan by creating its claim file, which only one caller can do
+     * -- exclusive creation is atomic on every filesystem, FUSE included. The
+     * claim says until when it holds, so one left by a slice that died is
+     * taken over once that has passed, and whose it is, so a slice that ran
+     * past it removes only its own.
+     *
+     * A lapsed claim is moved aside, not deleted. Two callers can both find it
+     * lapsed: the quicker takes it over and makes its own, and the slower,
+     * deleting by name, deleted that one instead -- and both slices ran.
+     * rename() moves one file, atomically, so the slower moves the quicker's
+     * claim, finds that it holds, and puts it back.
+     *
+     * @return array{0:string,1:string}|null
+     */
+    private function claim(float $seconds): ?array
+    {
+        $token = bin2hex(random_bytes(8));
+        for ($try = 0; $try < 2; $try++) {
+            $h = @fopen($this->claimFile, 'x');
+            if ($h !== false) {
+                fwrite($h, (time() + (int)ceil($seconds) + self::CLAIM_GRACE_SECONDS).' '.$token);
+                fclose($h);
+                return ['claim', $token];
+            }
+            if ($this->claimHolds($this->claimFile)) return null;
+            $aside = $this->claimFile.'.'.$token;
+            // Gone already: its slice ended, or another caller moved it.
+            if (!@rename($this->claimFile, $aside)) continue;
+            if (!$this->claimHolds($aside)) {
+                @unlink($aside);
+                continue;
+            }
+            @rename($aside, $this->claimFile);
+            return null;
+        }
+        return null;
+    }
+
+    private function claimHolds(string $file): bool
+    {
+        clearstatcache(true, $file);
+        $until = explode(' ', (string)@file_get_contents($file), 2)[0];
+        // Empty only while its taker is writing it: as fresh as the file.
+        $expires = ctype_digit($until) ? (int)$until : (int)@filemtime($file) + self::CLAIM_GRACE_SECONDS;
+        return $expires >= time();
+    }
+
+    /** @param array{0:string,1:mixed} $held what hold() returned */
+    private function release(array $held): void
+    {
+        [$how, $what] = $held;
+        if ($how === 'lock') {
+            @flock($what, LOCK_UN);
+            fclose($what);
+            return;
+        }
+        if (str_ends_with((string)@file_get_contents($this->claimFile), ' '.$what)) @unlink($this->claimFile);
+    }
+
+    private function begin(): array
+    {
+        if (@file_put_contents($this->listFile, '') === false) {
+            throw new RuntimeException('Unable to start the thumbnail scan', 500);
+        }
+        // Frames stored before ThumbnailService::FRAMES_EPOCH cannot be
+        // trusted: each is dropped as the walk finds its video, and made again
+        // -- here, with ffmpeg, or by the next client to show it. The first
+        // layout's frames are of the same age, so they go now, unadopted.
+        $dropFrames = $this->thumbs->framesEpoch() < ThumbnailService::FRAMES_EPOCH;
+        $counts = self::COUNTS;
+        if ($dropFrames) $counts['removed'] += $this->removeLegacy();
+        return [
+            'version' => 2,
+            'phase' => 'walk',
+            'dropFrames' => $dropFrames,
+            'startedAt' => gmdate('c'),
+            'finishedAt' => null,
+            'finishedTs' => 0,
+            'walk' => [rawurlencode('/')],
+            'found' => 0,
+            'offset' => 0,
+            'processed' => 0,
+            'sweep' => [''],
+            'counts' => $counts,
+        ];
+    }
+
+    /* ---- walk: what is there -------------------------------------------- */
+
+    private function walk(array $state, float $deadline): array
+    {
+        $out = @fopen($this->listFile, 'ab');
+        if ($out === false) throw new RuntimeException('Unable to write the thumbnail scan', 500);
+        try {
+            $root = $this->fs->root();
+            while ($state['walk'] && microtime(true) < $deadline) {
+                $relative = rawurldecode((string)array_pop($state['walk']));
+                $dir = $relative === '/' ? $root : $root.$relative;
+                if (!is_dir($dir)) continue;
+                // childPaths() applies the store's own rules: no symlinks, and
+                // none of CloudHub's folders at the root (the trash among them).
+                foreach ($this->fs->childPaths($dir) as $child) {
+                    $rel = $this->fs->relative($child);
+                    if (is_dir($child)) {
+                        $state['walk'][] = rawurlencode($rel);
+                    } elseif (is_file($child) && (ThumbnailService::isImage($child) || ThumbnailService::isVideo($child))) {
+                        if ($state['dropFrames'] && ThumbnailService::isVideo($child) && $this->thumbs->dropFrame($child)) {
+                            $state['counts']['removed']++;
+                        }
+                        fwrite($out, rawurlencode($rel)."\n");
+                        $state['found']++;
+                    }
+                }
+            }
+        } finally {
+            fclose($out);
+        }
+        if (!$state['walk']) {
+            if ($state['dropFrames']) $this->thumbs->markFramesEpoch();
+            $state['phase'] = 'make';
+        }
+        return $state;
+    }
+
+    /* ---- make: a thumbnail for each ---------------------------------------- */
+
+    private function make(array $state, float $deadline): array
+    {
+        $in = @fopen($this->listFile, 'rb');
+        if ($in === false) {
+            $state['phase'] = 'sweep';
+            return $state;
+        }
+        $finished = false;
+        try {
+            fseek($in, (int)$state['offset']);
+            $root = $this->fs->root();
+            while (microtime(true) < $deadline) {
+                $line = fgets($in);
+                if ($line === false) { $finished = true; break; }
+                $state['offset'] = (int)ftell($in);
+                $rel = rawurldecode(rtrim($line, "\r\n"));
+                if ($rel === '' || $rel === '/') continue;
+                $state['processed']++;
+                $state['counts'][$this->one($root.$rel)]++;
+            }
+        } finally {
+            fclose($in);
+        }
+        if ($finished) $state['phase'] = 'sweep';
+        return $state;
+    }
+
+    /**
+     * One file's thumbnail, and which count it belongs in.
+     *
+     * Unreadable files are the files' own business and counted as failed --
+     * the service has recorded them, so they are not decoded again until they
+     * change. What this server cannot do (no GD, no AVIF) is skipped rather
+     * than blamed on the file, and a fault of the server's is logged.
+     *
+     * A thumbnail that cannot be kept at all stops the slice, saying why: no
+     * room, nowhere to write, or storage that will not set a file's time. That
+     * is the server's storage, and the next photo would fail the same way --
+     * counting each as unreadable told the app's Settings that every photo was
+     * damaged. The thumbnails made before it stay made.
+     */
+    private function one(string $file): string
+    {
+        if (!is_file($file)) return 'skipped';
+        if (ThumbnailService::isVideo($file)) {
+            if ($this->thumbs->current($file, true) !== null) return 'valid';
+            if ($this->thumbs->adoptFrame($file)) return 'adopted';
+            // Made here with ffmpeg; without one, the first client to show the
+            // video sends its frame.
+            if (!$this->thumbs->makesVideoFrames() || !$this->thumbs->canKeep($file)) return 'skipped';
+        } elseif (!ThumbnailService::canDecode(ThumbnailService::extensionOf($file)) || !$this->thumbs->canKeep($file)) {
+            return 'skipped';
+        }
+        try {
+            return $this->thumbs->ensure($file, true)['status'] === ThumbnailService::GENERATED ? 'generated' : 'valid';
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === ThumbnailService::CANNOT_KEEP) throw $e;
+            if (in_array($e->getCode(), [415, 422], true)) return 'failed';
+            error_log('[thumbnails] '.$this->fs->relative($file).': '.$e->getMessage());
+            return 'failed';
+        }
+    }
+
+    /* ---- sweep: what no longer belongs ------------------------------------- */
+
+    private function sweep(array $state, float $deadline): array
+    {
+        $tree = $this->thumbs->tree();
+        while ($state['sweep'] && microtime(true) < $deadline) {
+            $rel = rawurldecode((string)array_pop($state['sweep']));
+            $dir = $tree.$rel;
+            if (!is_dir($dir) || is_link($dir)) continue;
+            $kept = 0;
+            foreach (scandir($dir) ?: [] as $name) {
+                if ($name === '.' || $name === '..') continue;
+                $full = $dir.'/'.$name;
+                if (!is_link($full) && is_dir($full)) {
+                    $state['sweep'][] = rawurlencode($rel.'/'.$name);
+                    $kept++;
+                } elseif ($this->belongs($full)) {
+                    $kept++;
+                } elseif (@unlink($full)) {
+                    $state['counts']['removed']++;
+                }
+            }
+            // Emptied by this pass: a folder of the mirror whose folder in the
+            // store is gone. Its parent goes on the next pass, if it empties.
+            if ($kept === 0 && $rel !== '') @rmdir($dir);
+        }
+        if (!$state['sweep']) {
+            $state['counts']['removed'] += $this->removeLegacy();
+            @unlink($this->listFile);
+            $state['phase'] = 'done';
+            $state['finishedAt'] = gmdate('c');
+            $state['finishedTs'] = time();
+        }
+        return $state;
+    }
+
+    /** Whether a file in the mirror is a current thumbnail or marker of something in the store. */
+    private function belongs(string $file): bool
+    {
+        if (is_link($file)) return false;
+        // Stamped with its original's time before the rename, so only its
+        // change time says how old a half-written one is.
+        if (str_ends_with($file, '.tmp')) return time() - (int)@filectime($file) < self::STALE_TEMP_SECONDS;
+        $source = $this->thumbs->sourceOf($file);
+        if ($source === null) return false;
+        $original = $this->fs->root().$source;
+        if (!is_file($original)) return false;
+        if (!ThumbnailService::isImage($original) && !ThumbnailService::isVideo($original)) return false;
+        return @filemtime($file) === @filemtime($original);
+    }
+
+    /**
+     * The first layout's folder, once every frame in it has been brought
+     * across -- which is what a finished pass means. What is left belongs to
+     * files long gone, or to images that have been made again at this size.
+     */
+    private function removeLegacy(): int
+    {
+        $dir = $this->thumbs->legacyDir();
+        if (!is_dir($dir) || is_link($dir)) return 0;
+        $removed = 0;
+        foreach (scandir($dir) ?: [] as $name) {
+            if ($name === '.' || $name === '..') continue;
+            $full = $dir.'/'.$name;
+            if (is_file($full) && @unlink($full)) $removed++;
+        }
+        @rmdir($dir);
+        return $removed;
+    }
+
+    /* ---- the scan's own state ---------------------------------------------- */
+
+    private function load(): ?array
+    {
+        if (!is_file($this->stateFile)) return null;
+        $state = json_decode((string)@file_get_contents($this->stateFile), true);
+        if (!is_array($state) || ($state['version'] ?? 0) !== 2
+            || !in_array($state['phase'] ?? null, ['walk', 'make', 'sweep', 'done'], true)) {
+            return null;
+        }
+        $state['counts'] = array_merge(self::COUNTS, array_map('intval', (array)($state['counts'] ?? [])));
+        $state['walk'] = array_values(array_map('strval', (array)($state['walk'] ?? [])));
+        $state['sweep'] = array_values(array_map('strval', (array)($state['sweep'] ?? [])));
+        $state['dropFrames'] = !empty($state['dropFrames']);
+        foreach (['found', 'offset', 'processed', 'finishedTs'] as $key) $state[$key] = (int)($state[$key] ?? 0);
+        return $state;
+    }
+
+    private function save(array $state): void
+    {
+        $tmp = $this->stateFile.'.'.bin2hex(random_bytes(4)).'.tmp';
+        $body = json_encode($state, JSON_UNESCAPED_SLASHES);
+        if ($body === false || @file_put_contents($tmp, $body) === false || !@rename($tmp, $this->stateFile)) {
+            @unlink($tmp);
+            throw new RuntimeException('Unable to record the thumbnail scan', 500);
+        }
+    }
+
+    private function report(?array $state, bool $busy): array
+    {
+        $counts = $state['counts'] ?? self::COUNTS;
+        return [
+            'started' => $state !== null,
+            'done' => ($state['phase'] ?? null) === 'done',
+            'busy' => $busy,
+            'phase' => $state['phase'] ?? null,
+            'found' => (int)($state['found'] ?? 0),
+            'processed' => (int)($state['processed'] ?? 0),
+            'generated' => $counts['generated'],
+            'valid' => $counts['valid'],
+            'adopted' => $counts['adopted'],
+            'failed' => $counts['failed'],
+            'skipped' => $counts['skipped'],
+            'removed' => $counts['removed'],
+            'startedAt' => $state['startedAt'] ?? null,
+            'finishedAt' => $state['finishedAt'] ?? null,
+            'format' => ThumbnailService::FORMAT,
+        ];
+    }
+}
